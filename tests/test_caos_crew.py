@@ -128,6 +128,12 @@ class PromptCases(Base):
         self.assertIn("INITIATIVE: acme/tracker#9", out)
         self.assertIn("SHARED_REPOS: acme/hub", out)
 
+    def test_work_without_a_spec_falls_back_to_the_initiative(self):
+        self.hub()
+        self.duo()
+        self.assertIn("Work with no spec: post that summary on INITIATIVE.", self.prompt("orchestrator", "duo"))
+        self.assertIn("With no spec issue, the \"Handoff\" comment goes on INITIATIVE.", self.prompt("planner", "duo"))
+
     def test_orca_workers_orchestrator_only(self):
         self.profile("orcaish", "REPOS: a\nOWNER: acme\nWORKERS: orca\nWORKERS_MAX: 5\n")
         self.profile("plainish", "REPOS: a\nOWNER: acme\nWORKERS: claude\n")
@@ -210,6 +216,15 @@ class GoldenCases(Base):
     def test_without_a_hub(self):
         self.profile("golden", "REPOS: alpha bankish\nOWNER: acme\n")
         self.check("github-no-hub.md", ROLES)
+
+    def test_an_initiative_without_a_hub_changes_nothing(self):
+        self.profile("golden", "REPOS: alpha bankish\nOWNER: acme\nINITIATIVE: acme/tracker#9\n")
+        self.check("github-no-hub.md", ROLES)
+
+    def test_a_hub_without_an_initiative(self):
+        self.hub()
+        self.profile("golden", "REPOS: alpha bankish\nOWNER: acme\n")
+        self.check("github-hub-no-initiative.md", ("orchestrator", "planner"))
 
     def test_with_a_hub_a_second_operator_and_an_account(self):
         self.profile("golden", "REPOS: alpha bankish\nOWNER: acme\nSHARED: hub\nINITIATIVE: acme/tracker#9\nWORKERS_MAX: 5\n\n## all\nALL-RULE\n## operator\nOP-RULE\n")

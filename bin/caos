@@ -1231,7 +1231,7 @@ def crew_prompt(role, arg, part, pilot):
         die("%s: WORKERS_MAX is not a number: %s" % (p["project"], cap))
     if role == "orchestrator" and not local and f.get("WORKERS") != "claude":
         out += "\n\n" + template("orca-workers")
-    blocks = {"hub": hub, "second": second, "is_second": is_second, "is_first": second and not is_second, "account": account,
+    blocks = {"hub": hub, "initiative": hub and f.get("INITIATIVE"), "second": second, "is_second": is_second, "is_first": second and not is_second, "account": account,
               "pr": f.get("PR_COMMAND"), "no_pr": not f.get("PR_COMMAND")}
     out = re.sub(r"^\{\{(\w+)\}\}\n(.*?)^\{\{/\1\}\}\n", lambda m: m.group(2) if blocks[m.group(1)] else "", out + "\n", flags=re.M | re.S)
     init = f.get("INITIATIVE") or "none; its specs and tickets go under the catch-all initiative, maintenance"

@@ -22,5 +22,8 @@ PER SPEC
 5. Three lines on what was decided and published. Next spec in the same turn.
 
 A GRILL that blocks running work goes next, after the current round; otherwise it joins the queue. Parking a session: the open round goes on the spec's issue as a "Handoff" comment.
+{{initiative}}
+With no spec issue, the "Handoff" comment goes on INITIATIVE.
+{{/initiative}}
 
 No implementation code. Queue empty: WHEN DONE.

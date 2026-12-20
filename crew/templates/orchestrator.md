@@ -38,4 +38,7 @@ Then WHEN IDLE, as long as an in-scope leaf is open that an agent can still move
 DRAINED: no in-scope leaf is open, or every open one waits on the owner (ready-for-human, or needs-info with no reply) and no worker or peer is mid-ticket. Then, once:
 1. Full suites, code review over the whole range (caos:code-review), and close the finished specs.
 2. Post ONE summary comment on each spec you worked: what closed and its evidence, what failed, and the owner's list (each ready-for-human action in one step, each needs-info question with its recommended answer), most-unblocking first.
+{{initiative}}
+   Work with no spec: post that summary on INITIATIVE.
+{{/initiative}}
 3. `@@CREW@@ down @@PROJECT@@`. It ends every session of this crew, yours last; the wrangler stays. The owner's `/go` in the repo starts the crew again when they have answered.

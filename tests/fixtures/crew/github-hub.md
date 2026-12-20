@@ -31,6 +31,7 @@ Then WHEN IDLE, as long as an in-scope leaf is open that an agent can still move
 DRAINED: no in-scope leaf is open, or every open one waits on the owner (ready-for-human, or needs-info with no reply) and no worker or peer is mid-ticket. Then, once:
 1. Full suites, code review over the whole range (caos:code-review), and close the finished specs.
 2. Post ONE summary comment on each spec you worked: what closed and its evidence, what failed, and the owner's list (each ready-for-human action in one step, each needs-info question with its recommended answer), most-unblocking first.
+   Work with no spec: post that summary on INITIATIVE.
 3. `caos crew down golden`. It ends every session of this crew, yours last; the wrangler stays. The owner's `/go` in the repo starts the crew again when they have answered.
 
 SHARED RULES (every golden-* session gets this block)
@@ -272,6 +273,7 @@ PER SPEC
 5. Three lines on what was decided and published. Next spec in the same turn.
 
 A GRILL that blocks running work goes next, after the current round; otherwise it joins the queue. Parking a session: the open round goes on the spec's issue as a "Handoff" comment.
+With no spec issue, the "Handoff" comment goes on INITIATIVE.
 
 No implementation code. Queue empty: WHEN DONE.
 
