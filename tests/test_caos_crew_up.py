@@ -366,6 +366,30 @@ class Preflight(Up):
         sh(os.path.join(d, "CLAUDE.md"), "## Agent skills\n")
         self.refused("raw", "operator", why="docs/agents")
 
+    def test_agent_skills_block_in_either_claude_md(self):
+        self.profile("alt", "REPOS: acme/alt\n")
+        d = self.clone("r/alt", "acme/alt")
+        self.orca([d], [])
+        self.board([issue(1, "x")], repo="acme/alt")
+        root, nested = os.path.join(d, "CLAUDE.md"), os.path.join(d, ".claude", "CLAUDE.md")
+        both = "no `## Agent skills` block in CLAUDE.md or .claude/CLAUDE.md"
+        os.remove(root)
+        self.refused("alt", "operator", why=both)
+        sh(nested, "# x\n")
+        self.refused("alt", "operator", why=both)
+        sh(root, "# x\n")
+        self.refused("alt", "operator", why=both)
+        sh(nested, "# x\n\n## Agent skills\n")
+
+        def passes():
+            p = self.crew("up", "alt", "--dry-run")
+            self.assertEqual(p.returncode, 0, p.stderr)
+        passes()
+        os.remove(root)
+        passes()
+        os.symlink(os.path.join(d, "gone.md"), root)
+        passes()
+
     def test_tracker_must_be_github_issues(self):
         self.profile("trk", "REPOS: acme/trk\n")
         d = self.clone("r/trk", "acme/trk")

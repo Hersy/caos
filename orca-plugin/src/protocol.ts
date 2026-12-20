@@ -11,7 +11,6 @@ export type Waiting = {
 
 declare module 'orca' {
   interface PluginRequests {
-    'wrangler.focus': { output: { result: string } }
     'waiting.get': { output: { items: Waiting[] } }
   }
   interface PluginPanelEvents {

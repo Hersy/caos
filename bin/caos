@@ -1182,7 +1182,6 @@ def wrangler_scope():
 
 
 def fingerprinter(arg):
-    """A function that takes the fingerprint of what the project or the wrangler covers."""
     if arg != WRANGLER and is_wrangler(arg):
         dirs = list(dict.fromkeys(d for p in wrangler_projects(arg) for d, _ in p["trackers"]))
         return lambda: local_fingerprint(dirs)
@@ -1226,9 +1225,7 @@ def crew_prompt(role, arg, part, pilot):
     account = role_map("browser_accounts", r"\s*,\s*").get(role)
     kind = "local-" if local else ""
     out = template(kind + ("operator" if is_second else role)) + "\n\n" + template(kind + "common")
-    cap = f.get("WORKERS_MAX") or "3"
-    if not cap.isdigit():
-        die("%s: WORKERS_MAX is not a number: %s" % (p["project"], cap))
+    cap = str(workers_max(p))
     if role == "orchestrator" and not local and f.get("WORKERS") != "claude":
         out += "\n\n" + template("orca-workers")
     blocks = {"hub": hub, "initiative": hub and f.get("INITIATIVE"), "second": second, "is_second": is_second, "is_first": second and not is_second, "account": account,
@@ -1403,13 +1400,17 @@ def here_root():
     return None if p.returncode else os.path.dirname(os.path.realpath(p.stdout.strip()))
 
 
-def not_set_up(d):
+def has_skills_block(path):
     try:
-        text = open(os.path.join(d, "CLAUDE.md")).read()
+        with open(path) as f:
+            return bool(re.search(r"^## Agent skills\s*$", f.read(), re.M))
     except OSError:
-        return "no CLAUDE.md"
-    if not re.search(r"^## Agent skills\s*$", text, re.M):
-        return "CLAUDE.md has no `## Agent skills` block"
+        return False
+
+
+def not_set_up(d):
+    if not any(has_skills_block(os.path.join(d, f)) for f in ("CLAUDE.md", ".claude/CLAUDE.md")):
+        return "no `## Agent skills` block in CLAUDE.md or .claude/CLAUDE.md"
     miss = [f for f in AGENT_DOCS if not os.path.isfile(os.path.join(d, "docs", "agents", f + ".md"))]
     if miss:
         return "docs/agents lacks " + ", ".join(m + ".md" for m in miss)
@@ -1943,7 +1944,6 @@ def create_worktree(orca, args, ref):
 
 
 def local_worker_ticket(p, ref):
-    """The tracker folder, the clone and the ticket that ref names in a local project."""
     if not re.fullmatch(r"[\w.-]+/\d+", ref):
         die("bad ref: %s (want <folder>/<number>)" % ref)
     hit = [(d, c, t) for d, c in p["trackers"] for t in matching(local_tickets(d), ref)]
@@ -1972,7 +1972,6 @@ def local_branch(p, t):
 
 
 def recorded_worktree(c, ref):
-    """The worktree and branch that the clone's git config records for a local ticket."""
     rows = git_out("-C", c, "config", "--get-regexp", r"^branch\..*\.workitem$").stdout.splitlines()
     mine = {k[len("branch."):-len(".workitem")] for k, _, v in (r.partition(" ") for r in rows) if v == ref}
     path = None

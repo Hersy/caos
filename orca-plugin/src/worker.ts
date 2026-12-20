@@ -57,7 +57,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     return r.focused ? `focused ${t.id}` : `not focused ${t.id}`
   }
   orca.commands.register('wrangler.focus', focus)
-  orca.panels.handle('wrangler.focus', async () => ({ result: await focus() }))
 
   load()
   void bar()
