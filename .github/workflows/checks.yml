@@ -1,0 +1,26 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install gitleaks (the publish tests use it)
+        run: |
+          scripts/install-gitleaks "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Check tests (includes the caos command tests)
+        run: sh tests/check.sh
+      - name: Repo check
+        run: scripts/check
+      - name: Upstream diff test
+        run: sh tests/upstream-diff.sh

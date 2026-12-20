@@ -1,0 +1,49 @@
+{
+  "manifestVersion": 2,
+  "id": "wrangler",
+  "name": "Wrangler",
+  "version": "0.1.0",
+  "description": "The wrangler's WAITING list: a status bar count and a sidebar panel fed by ~/.caos/wrangler/waiting.json.",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "waiting",
+        "title": "Waiting",
+        "icon": "flag",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "wrangler.focus",
+        "title": "Wrangler: focus the wrangler terminal"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "waiting",
+        "text": "⚑ 0",
+        "tooltip": "Owner steps waiting; press to focus the wrangler",
+        "command": "wrangler.focus"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

@@ -1,0 +1,169 @@
+#!/bin/sh
+# Repo check: skills parse, no file holds a private term, removed pieces stay removed.
+root="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
+cd "$root" || exit 2
+bad=0
+err() { echo "check: $*"; bad=1; }
+# The local tracker case is one line, ahead of the GitHub cases; those are checked on the text without it.
+local_case() { # text name
+  l=$(printf '%s\n' "$1" | grep -i 'a local tracker')
+  [ -n "$l" ] || { err "$2 does not state the local tracker case"; return; }
+  [ "$(printf '%s\n' "$l" | wc -l)" -eq 1 ] || err "$2 names a local tracker on more than one line: the GitHub cases would go unchecked"
+  printf '%s\n' "$l" | grep -qF '`caos crew up`' || err "$2 local tracker case does not start the crew with caos crew up"
+  printf '%s\n' "$l" | grep -qi 'no orca' || err "$2 local tracker case does not cover no Orca"
+  printf '%s\n' "$l" | grep -qi 'no profile' || err "$2 local tracker case does not cover no profile"
+  printf '%s\n' "$l" | grep -qi 'never orchestrate' || err "$2 local tracker case does not forbid orchestrating in the session"
+  printf '%s\n' "$1" | grep -i 'no orca' | head -1 | grep -qi 'a local tracker' || err "$2 local tracker case does not come before the GitHub cases"
+}
+
+for d in skills/*/; do
+  [ -d "$d" ] || continue
+  n="${d#skills/}"; n="${n%/}"; f="${d}SKILL.md"
+  [ -f "$f" ] || { err "$n: SKILL.md missing"; continue; }
+  fm=$(awk 'NR==1{if($0!="---")exit; next} $0=="---"{ok=1;exit} {print} END{if(!ok)exit 1}' "$f") || { err "$f: frontmatter does not parse"; continue; }
+  name=$(printf '%s\n' "$fm" | sed -n 's/^name: *//p' | head -1)
+  desc=$(printf '%s\n' "$fm" | sed -n 's/^description: *//p' | head -1)
+  [ -n "$name" ] || err "$f: name missing"
+  [ -n "$desc" ] || err "$f: description missing"
+  [ -z "$name" ] || [ "$name" = "$n" ] || err "$f: name '$name' differs from directory '$n'"
+done
+
+# Private terms: one extended regular expression per line. The public copy has no such file.
+T=.github/private-terms
+if [ -f "$T" ]; then
+  pats=$(sed -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' "$T")
+  if [ -z "$pats" ]; then err "$T holds no term"
+  elif [ "$(printf 'x\n' | grep -qE -e "$pats" 2>/dev/null; echo $?)" -gt 1 ]; then err "cannot read the terms in $T"
+  else
+    LC_ALL=C grep -rnaiE --exclude-dir=.git --exclude-dir=graphify-out --exclude-dir=.claude --exclude-dir=__pycache__ \
+      -e "$pats" . | cut -d: -f1,2 | sed 's/^/check: private term in /' | grep . && bad=1
+    find . \( -name .git -o -name graphify-out -o -name .claude -o -name __pycache__ \) -prune -o -type f -print \
+      | LC_ALL=C grep -iE -e "$pats" | sed 's/^/check: private term in the file name /' | grep . && bad=1
+  fi
+fi
+
+for p in skills/brief skills/ingest skills/implement skills/implement-spec hooks/brief-gate.sh; do
+  [ -e "$p" ] && err "$p must not exist"
+done
+grep -rIil -e "manual testing" -e "external access" skills/triage 2>/dev/null | while read -r p; do echo "check: $p names a banned human reason"; done | grep . && bad=1
+[ -d skills/to-tickets ] && [ ! -f skills/to-tickets/EVALUATOR.md ] && err "skills/to-tickets/EVALUATOR.md missing: tickets publish only after evaluation"
+if [ -f skills/to-tickets/SKILL.md ]; then
+  start=$(awk '/^## Starting the work/{f=1;next} /^## /{f=0} f' skills/to-tickets/SKILL.md)
+  [ -n "$start" ] || err "skills/to-tickets has no Starting the work section"
+  local_case "$start" "skills/to-tickets Starting the work"
+  start=$(printf '%s\n' "$start" | grep -vi 'a local tracker')
+  O=skills/to-tickets/ORCHESTRATOR.md
+  printf '%s\n' "$start" | grep -q 'ORCHESTRATOR\.md' || err "skills/to-tickets Starting the work does not point at ORCHESTRATOR.md"
+  printf '%s\n' "$start" | grep -q '13' || err "skills/to-tickets Starting the work does not state the 13-point rule"
+  printf '%s\n' "$start" | grep -q 'next `/go`' || err "skills/to-tickets Starting the work does not report the rest for the next /go"
+  printf '%s\n' "$start" | grep -qF 'caos settings' || err "skills/to-tickets Starting the work does not name caos settings for the subagent model"
+  printf '%s\n' "$start" | grep -qF 'caos crew up' || err "skills/to-tickets Starting the work does not name caos crew up"
+  printf '%s\n' "$start" | grep -qF 'caos crew status' || err "skills/to-tickets Starting the work does not test caos crew status for the no-Orca fallback"
+  printf '%s\n' "$start" | grep -q 'No Orca\|no Orca' || err "skills/to-tickets Starting the work does not state the no-Orca fallback"
+  printf '%s\n' "$start" | grep -qF -e '--dry-run' || err "skills/to-tickets Starting the work does not use caos crew up --dry-run"
+  if [ -f "$O" ]; then
+    for v in "pull request per ticket, merged by the crew" "pull request per ticket, merged by the owner" "direct push to the default branch" "(default)"; do
+      grep -qF -e "$v" "$O" || err "$O does not state delivery value: $v"
+    done
+    grep -qF 'GitHub repos only' "$O" || err "$O does not limit itself to GitHub repos"
+    grep -qF 'caos settings' "$O" || err "$O does not name caos settings as the subagent model's source"
+    run=$(awk '/^## What you run/{f=1;next} /^## /{f=0} f' "$O")
+    printf '%s\n' "$run" | grep -qF '`caos pending`' || err "$O What you run does not name caos pending as the source of runnable tickets"
+    printf '%s\n' "$run" | grep -qiE 'ready-for-agent|blocker|needs-|ready-for-human' && err "$O What you run restates what runnable means: caos pending owns it"
+    for w in Hersy "tracker#" repo-context disk-clean ponytail src/CLAUDE.md graphify "crew up" "crew prompt" "crew status" "crew down" "crew filler"; do
+      grep -qF -e "$w" "$O" && err "$O names $w: private or crew-only"
+    done
+  else
+    err "$O missing: Starting the work points at it"
+  fi
+fi
+[ -f skills/to-spec/SKILL.md ] && ! grep -q "to-tickets" skills/to-spec/SKILL.md && err "skills/to-spec does not continue into to-tickets"
+[ -f skills/go/SKILL.md ] && ! grep -q "^disable-model-invocation: true" skills/go/SKILL.md && err "skills/go must be owner-typed only"
+grep -qs "crew up" skills/corrupt/SKILL.md && err "skills/corrupt must not start a crew: the owner drains a repo with /go"
+grep -qs "repo-context" skills/corrupt/SKILL.md && err "skills/corrupt names repo-context: it runs by the agent docs guard, not the private classifier"
+if [ -f skills/go/SKILL.md ]; then
+  [ -f skills/pending/SKILL.md ] || err "skills/pending missing: go's drain mode runs it"
+  drain=$(awk '/^## No design/{f=1;next} /^## /{f=0} f' skills/go/SKILL.md)
+  local_case "$drain" "skills/go drain section"
+  drain=$(printf '%s\n' "$drain" | grep -vi 'a local tracker')
+  printf '%s\n' "$drain" | grep -q '`caos pending`' || err "skills/go drain section does not run caos pending"
+  printf '%s\n' "$drain" | grep -q '`pending' && err "skills/go drain section names a bare pending command"
+  printf '%s\n' "$drain" | grep -q '13' || err "skills/go drain section does not state the 13-point rule"
+  printf '%s\n' "$drain" | grep -q 'next `/go`' || err "skills/go drain section does not report the rest for the next /go"
+  printf '%s\n' "$drain" | grep -qF 'caos crew up' || err "skills/go drain section does not name caos crew up"
+  printf '%s\n' "$drain" | grep -qF 'caos crew status' || err "skills/go drain section does not test caos crew status for the no-Orca fallback"
+  printf '%s\n' "$drain" | grep -q 'No Orca\|no Orca' || err "skills/go drain section does not state the no-Orca fallback"
+  printf '%s\n' "$drain" | grep -qF -e '--dry-run' || err "skills/go drain section does not use caos crew up --dry-run"
+  printf '%s\n' "$drain" | grep -q 'Starting the work' || err "skills/go drain section does not start the work by to-tickets' Starting the work"
+  printf '%s\n' "$drain" | grep -qiE 'runnable\*\*|every blocker closed' && err "skills/go drain section restates what runnable means: pending owns it"
+fi
+if [ -f skills/pending/SKILL.md ]; then
+  grep -q "^disable-model-invocation: true" skills/pending/SKILL.md || err "skills/pending must be owner-typed only"
+  grep -q '`caos pending`' skills/pending/SKILL.md || err "skills/pending does not run caos pending"
+  grep -q '`pending' skills/pending/SKILL.md && err "skills/pending names a bare pending command"
+  grep -q "crew up" skills/pending/SKILL.md && err "skills/pending must not start a crew"
+  [ -f .claude-plugin/plugin.json ] && ! grep -q '"./skills/pending"' .claude-plugin/plugin.json && err "skills/pending missing from plugin.json skills"
+fi
+old1="setup-matt""-pocock-skills"; old2="ask""-matt"
+for p in "skills/$old1" "skills/$old2"; do [ -e "$p" ] && err "$p must not exist"; done
+grep -rIl --exclude-dir=.git --exclude-dir=graphify-out --exclude-dir=.claude --exclude-dir=upstream --exclude-dir=.scratch \
+  --exclude=check --exclude=check.sh -e "$old1" -e "$old2" . | while read -r p; do echo "check: $p names a removed skill"; done | grep . && bad=1
+S=skills/setup-hersy-caos-skills/SKILL.md
+if [ -f "$S" ]; then
+  grep -q "^disable-model-invocation: true" "$S" || err "$S must be owner-typed only"
+  for l in needs-triage needs-info ready-for-agent ready-for-human wontfix; do
+    grep 'gh label create' "$S" | grep -q -e "$l" || err "$S has no gh label create for $l"
+  done
+  grep -q -e 'gh label create.*--force' "$S" && err "$S must not overwrite existing labels"
+  for v in "pull request per ticket, merged by the crew" "pull request per ticket, merged by the owner" "direct push to the default branch"; do
+    grep -q -e "$v" "$S" || err "$S does not name delivery value: $v"
+  done
+  [ -f .claude-plugin/plugin.json ] && ! grep -q '"./skills/setup-hersy-caos-skills"' .claude-plugin/plugin.json && err "setup-hersy-caos-skills missing from plugin.json skills"
+fi
+A=skills/ask-hersy/SKILL.md
+if [ -f "$A" ]; then
+  grep -q "^disable-model-invocation: true" "$A" || err "$A must be owner-typed only"
+  grep -q "setup-hersy-caos-skills" "$A" || err "$A does not route to setup-hersy-caos-skills"
+  [ -f .claude-plugin/plugin.json ] && ! grep -q '"./skills/ask-hersy"' .claude-plugin/plugin.json && err "ask-hersy missing from plugin.json skills"
+fi
+for f in skills/to-spec/SKILL.md skills/to-tickets/SKILL.md skills/to-tickets/EVALUATOR.md skills/triage/SKILL.md skills/to-tickets/METHOD.md; do
+  [ -f "$f" ] || continue
+  grep -qi -e 'maintenance' "$f" && err "$f names maintenance: say the catch-all initiative"
+  grep -q -e 'Hersy' -e 'tracker#' "$f" && err "$f names Hersy or a hub issue"
+  grep -qE 'repos/[^ ]*/readme' "$f" && err "$f fetches a README from another repo: the rubric is skills/to-tickets/METHOD.md"
+done
+for pat in 'Hersy' 'tracker#' '~/' '/Users/' '$HOME' 'repo-context' 'agent-setup' 'tickets-to-github' 'ponytail' 'graphify' 'claude-mem' 'superpowers'; do
+  grep -rIlF -e "$pat" skills 2>/dev/null | while read -r p; do echo "check: $p names $pat: private or another plugin's"; done | grep . && bad=1
+done
+grep -rIliE 'initiative (new|add|move|estimate|status|ls|close|backup)([^[:alnum:]]|$)' skills 2>/dev/null | while read -r p; do sed 's/caos hub initiative//g' "$p" | grep -qiE 'initiative (new|add|move|estimate|status|ls|close|backup)([^[:alnum:]]|$)' && echo "check: $p names an initiative command: use caos hub"; done | grep . && bad=1
+grep -rIlE '`(pending|crew)[` ]' skills 2>/dev/null | while read -r p; do echo "check: $p names a bare pending or crew command: use caos pending or caos crew"; done | grep . && bad=1
+for f in crew/templates/*.md; do
+  [ -f "$f" ] || continue
+  for w in Hersy 'tracker#' src/CLAUDE.md ponytail i-have-adhd graphify disk-clean repo-context agent-setup Keychain Chrome; do
+    grep -qiF -e "$w" "$f" && err "$f names $w: templates ship generic"
+  done
+  sed 's/caos hub initiative//g' "$f" | grep -qiE 'initiative (new|add|move|estimate|status|ls|close|backup)([^[:alnum:]]|$)' && err "$f names a retired initiative command"
+done
+for f in crew/templates/*.md crew/agents.json skills/to-tickets/ORCHESTRATOR.md; do
+  [ -f "$f" ] || continue
+  grep -iwE -e 'company|chrome|adb|orca-cli' "$f" >/dev/null && err "$f names a company, Chrome, adb or orca-cli: private rules go in a profile section"
+done
+if [ -f skills/pr/SKILL.md ]; then
+  P=skills/pr/SKILL.md
+  grep -qF 'cannot push' "$P" || err "$P does not say a repo you cannot push to follows its own conventions"
+  grep -qiF 'fork' "$P" || err "$P does not cover a pull request opened from a fork"
+  grep -qiF 'contributing guide' "$P" || err "$P does not follow the base repo's contributing guide"
+  grep -qiF 'pull request template' "$P" || err "$P does not follow the base repo's pull request template"
+  grep -qiF 'language of' "$P" || err "$P does not follow the language of the repo's recent merged pull requests"
+  grep -qiF 'tone' "$P" || err "$P does not state the tone rule"
+  grep -qiF 'has neither' "$P" || err "$P does not state the where-it-looked line"
+fi
+if [ -f skills/pr-reply/SKILL.md ]; then
+  R=skills/pr-reply/SKILL.md
+  grep -qF 'posts nothing' "$R" || err "$R does not state that it posts nothing"
+  grep -qF "sending it is the user's" "$R" || err "$R does not say sending a reply is the user's"
+  grep -q "^disable-model-invocation: true" "$R" && err "$R must be invocable by the model: drafting is safe"
+  awk '/^```/{f=!f;next} !f' "$R" | grep -qE 'gh (api|pr (comment|review)|issue comment)|graphql' && err "$R names a posting command outside its draft block"
+  [ -f .claude-plugin/plugin.json ] && ! grep -q '"./skills/pr-reply"' .claude-plugin/plugin.json && err "pr-reply missing from plugin.json skills"
+fi
+exit $bad

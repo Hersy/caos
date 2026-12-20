@@ -1,0 +1,1 @@
+{"hooks":{"PreCompact":[{"hooks":[{"type":"command","command":"caos crew hook precompact 2>/dev/null || true"}]}],"SessionStart":[{"matcher":"compact","hooks":[{"type":"command","command":"caos crew hook resume 2>/dev/null || true"}]}]},"permissions":{"allow":["Bash(caos crew:*)"]}}

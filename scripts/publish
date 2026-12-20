@@ -1,0 +1,77 @@
+#!/bin/sh
+# Add one commit to <remote>'s main holding the files of <commit> (default HEAD) without the private terms file.
+set -eu
+die() { echo "publish: $*" >&2; exit 1; }
+[ $# -ge 1 ] && [ $# -le 2 ] || die "usage: scripts/publish <remote> [commit]"
+remote=$1; terms=.github/private-terms
+command -v gitleaks >/dev/null || die "gitleaks is not installed"
+commit=$(git rev-parse --verify -q "${2:-HEAD}^{commit}") || die "no commit ${2:-HEAD}"
+cd "$(git rev-parse --show-toplevel)"
+case $remote in [!/]*) [ ! -d "$remote" ] || remote=$PWD/$remote ;; esac
+objects=$(cd "$(git rev-parse --git-common-dir)/objects" && pwd)
+export LC_ALL=C TZ=UTC
+
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+git show "$commit:$terms" > "$t/raw" 2>/dev/null || die "$terms is missing from the commit"
+sed -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' "$t/raw" > "$t/terms"
+[ -s "$t/terms" ] || die "$terms holds no term"
+version=$(git show "$commit:.claude-plugin/plugin.json" | sed -n 's/^ *"version": *"\([0-9][0-9.]*\)".*/\1/p')
+[ -n "$version" ] || die "no plugin version in the commit"
+
+# A repo of its own: this repo's hooks and config must not act on the push.
+git init -q --bare "$t/pub.git"
+echo "$objects" > "$t/pub.git/objects/info/alternates"
+mkdir -p "$t/scan/files"; cd "$t"
+export GIT_DIR="$t/pub.git" GIT_WORK_TREE="$t/scan/files"
+# Scan the bytes that are pushed: no attribute may convert them on checkout.
+mkdir -p "$GIT_DIR/info"
+echo '* -text !eol !ident !filter !working-tree-encoding' > "$GIT_DIR/info/attributes"
+git read-tree "$commit^{tree}"
+(cd scan/files && git update-index --force-remove -- "$terms")
+tree=$(git write-tree)
+
+git -c core.quotePath=false ls-tree -r "$tree" > list
+odd=$(awk '$1 != "100644" && $1 != "100755"' list | cut -f2-)
+[ -z "$odd" ] || die "not a regular file: $odd"
+cut -f2- list > scan/names
+(cd scan/files && git checkout-index -a)
+
+bad=0
+term_hits() { # writes path:line:text to hits
+  rc=0; (cd scan && grep -rnaiE -f ../terms -- "$1" /dev/null) > hits || rc=$?
+  [ "$rc" -le 1 ] || die "cannot scan for the terms of $terms"
+}
+term_hits files
+if [ -s hits ]; then bad=1; cut -d: -f1,2 hits | sed 's|^files/|publish: private term in |' >&2; fi
+term_hits names
+if [ -s hits ]; then bad=1; cut -d: -f3- hits | sed 's|^|publish: private term in the file name |' >&2; fi
+
+rc=0
+env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML gitleaks dir scan --no-banner --redact --ignore-gitleaks-allow \
+  --exit-code 9 --report-format json --report-path leaks.json > gitleaks.log 2>&1 || rc=$?
+case $rc in
+  0) [ -s leaks.json ] || die "gitleaks wrote no report" ;;
+  9) bad=1
+    python3 -I - >&2 <<'PY' ;;
+import json
+for x in json.load(open("leaks.json")):
+    where = x["File"].split("scan/", 1)[-1]
+    where = "a file name, entry" if where == "names" else where.split("files/", 1)[-1]
+    print("publish: secret (%s) in %s:%s" % (x["RuleID"], where, x["StartLine"]))
+PY
+  *) cat gitleaks.log >&2; die "gitleaks failed" ;;
+esac
+[ "$bad" = 0 ] || die "nothing pushed"
+
+head=$(git ls-remote "$remote" refs/heads/main) || die "cannot read $remote"
+parent=
+if [ -n "$head" ]; then
+  git fetch -q --no-tags "$remote" refs/heads/main
+  parent=$(git rev-parse FETCH_HEAD)
+  [ "$(git rev-parse "$parent^{tree}")" != "$tree" ] || { echo "publish: no change in the files"; exit 0; }
+fi
+export GIT_AUTHOR_NAME=caos GIT_AUTHOR_EMAIL=caos@noreply.invalid GIT_COMMITTER_NAME=caos GIT_COMMITTER_EMAIL=caos@noreply.invalid
+unset GIT_AUTHOR_DATE GIT_COMMITTER_DATE
+new=$(git commit-tree "$tree" ${parent:+-p "$parent"} -m "caos $version")
+git push -q "$remote" "$new:refs/heads/main"
+echo "publish: caos $version pushed"

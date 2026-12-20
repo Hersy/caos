@@ -1,0 +1,38 @@
+{
+  "name": "caos",
+  "version": "0.5.42",
+  "author": {
+    "name": "Hersy"
+  },
+  "skills": [
+    "./skills/ask-hersy",
+    "./skills/code-review",
+    "./skills/codebase-design",
+    "./skills/corrupt",
+    "./skills/diagnosing-bugs",
+    "./skills/domain-modeling",
+    "./skills/go",
+    "./skills/grill-me",
+    "./skills/grill-with-docs",
+    "./skills/grilling",
+    "./skills/handoff",
+    "./skills/improve-codebase-architecture",
+    "./skills/pending",
+    "./skills/pr",
+    "./skills/pr-reply",
+    "./skills/prototype",
+    "./skills/research",
+    "./skills/retro",
+    "./skills/setup-hersy-caos-skills",
+    "./skills/tdd",
+    "./skills/teach",
+    "./skills/to-questionnaire",
+    "./skills/to-spec",
+    "./skills/to-tickets",
+    "./skills/triage",
+    "./skills/wait-what",
+    "./skills/wayfinder",
+    "./skills/wizard",
+    "./skills/writing-for-agents"
+  ]
+}

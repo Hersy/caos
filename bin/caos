@@ -1,0 +1,2289 @@
+#!/usr/bin/env python3
+import os
+import sys
+
+FLOOR = tuple(int(x) for x in os.environ.get("CAOS_PYTHON_FLOOR", "3.9").split("."))
+if sys.version_info[:2] < FLOOR:
+    sys.exit("caos: python %d.%d or newer is required, found %d.%d" % (FLOOR + sys.version_info[:2]))
+
+import calendar
+import contextlib
+import fcntl
+import glob
+import hashlib
+import json
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import time
+import urllib.parse
+
+GH_MIN = (2, 94)
+USAGE = """usage: caos pending [--all|<repo>]
+       caos claim <folder/number|number|key>
+       caos ticket set <folder/number|number|key> <status>
+       caos ticket log <folder/number|number|key> <brief|handoff|evidence|question|owner-step|reply|note>   (the text on stdin)
+       caos ticket show <folder/number|number|key>
+       caos estimate <ref> <1|2|3|5|8> "<rationale>"
+       caos settings
+       caos hub new <slug> "<title>" [--body-file <path|->]
+       caos hub add <ref> [--parent <ref>]
+       caos hub status <ref> <todo|in-progress|in-review|done>
+       caos hub ls
+       caos hub move <ref> --parent <ref|slug>
+       caos hub backup [--out <dir>]
+       caos hub close <slug|ref>
+       caos crew up [project] [--dry-run] [--pilot] [role...]
+       caos crew up <wrangler|wrangler-<name>> [--dry-run]
+       caos crew down [project] [role...]
+       caos crew down <wrangler|wrangler-<name>>
+       caos crew exit
+       caos crew status [project|wrangler|wrangler-<name>]
+       caos crew worker <project> <ref> [--dry-run]
+       caos crew worker --close <project> <ref>
+       caos crew filler [project] [--pilot]
+       caos crew filler --release <ref>
+       caos crew pilot --release [project]
+       caos crew hook <precompact|resume>
+       caos crew prompt <orchestrator|operator|operator-<name>|unlocker|planner|worker> [project] [--part=open|body] [--pilot]
+       caos crew prompt <wrangler|wrangler-<name>> [--part=open|body]
+       caos crew agents
+       caos crew state [project|wrangler|wrangler-<name>]
+       caos crew watch [project|wrangler|wrangler-<name>] <state>
+       caos crew wrangler-sync
+       caos crew wrangler-overdue <ref>"""
+SETTINGS = {"hub": "", "hub_dir": "", "subagent_model": "sonnet", "role_modes": "", "role_models": "", "never_here": "", "worker_model": "sonnet", "wrangler_status": "", "wrangler_opening": "", "pace_command": "", "tracker_dir_command": "", "tracker_root": "", "tracker_status_command": "", "unblocking_statuses": "done,wontfix", "claude_config_dir": "", "second_operator": "", "browser_accounts": "", "effort": "", "doer_model": "sonnet"}
+ESTIMATE = "<!-- estimate -->"
+STATUSES = ("Todo", "In progress", "In review", "Done")
+STATUS_COLORS = {"Todo": "GRAY", "In progress": "YELLOW", "In review": "BLUE", "Done": "GREEN"}
+CATCH_ALL = "maintenance"
+SUB_ISSUE_CAP = 100
+ISSUE_Q = """query Issue($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){id nameWithOwner
+issue(number:$number){id databaseId number title state body subIssues(first:100){totalCount nodes{id databaseId number state closedAt repository{nameWithOwner}}}
+parent{id number repository{nameWithOwner}} projectItems(first:50){nodes{id project{id title closed}}}}}}"""
+
+ISSUES = """issues(states:OPEN,first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{number title body createdAt
+labels(first:20){nodes{name}} assignees(first:1){totalCount} subIssues(first:1){totalCount} comments(last:20){nodes{body}}
+blockedBy(first:50){nodes{state}} blocking(first:50){nodes{state}}
+closedByPullRequestsReferences(first:1,includeClosedPrs:false){totalCount}}}"""
+REPO_Q = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){nameWithOwner %s}}" % ISSUES
+VIEWER_Q = "query{viewer{login repositories(first:100,ownerAffiliations:OWNER){nodes{nameWithOwner}}}}"
+
+
+def die(msg):
+    sys.exit("caos: " + msg)
+
+
+def gh(*args, input=None):
+    p = subprocess.run(["gh"] + list(args), input=input, capture_output=True, text=True)
+    if p.returncode:
+        die((p.stderr or p.stdout).strip() or "gh failed")
+    return p.stdout
+
+
+def preflight():
+    if not shutil.which("gh"):
+        die("gh is not installed; install GitHub CLI %d.%d or newer" % GH_MIN)
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", gh("--version"))
+    if not m or tuple(map(int, m.groups()[:2])) < GH_MIN:
+        die("gh %s is older than %d.%d; upgrade it" % (m.group(0) if m else "?", GH_MIN[0], GH_MIN[1]))
+    if subprocess.run(["gh", "auth", "status"], capture_output=True).returncode:
+        die("gh is not authenticated; run `gh auth login`")
+
+
+def github_repo():
+    if subprocess.run(["git", "rev-parse", "--git-dir"], capture_output=True).returncode:
+        die("not in a git repo; run it inside a repo or pass <owner/repo>")
+    p = subprocess.run(["git", "config", "--get-regexp", r"^remote\..*\.url$"], capture_output=True, text=True)
+    for line in p.stdout.splitlines():
+        m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", line)
+        if m:
+            return "%s/%s" % m.groups()
+
+
+def current_repo():
+    full = github_repo()
+    if not full:
+        die("no GitHub remote and no local tracker (`tracker_dir_command` in caos settings) for this repo; pass <owner/repo>")
+    return full
+
+
+def tracker_dir(path="."):
+    cmd = read_settings().get("tracker_dir_command")
+    if not cmd:
+        return None
+    p = subprocess.run(shlex.split(cmd) + [path], capture_output=True, text=True)
+    d = p.stdout.strip()
+    return d if p.returncode == 0 and os.path.isdir(d) else None
+
+
+def local_fallback():
+    if subprocess.run(["git", "rev-parse", "--git-dir"], capture_output=True).returncode or github_repo():
+        return None
+    return tracker_dir()
+
+
+def front(path):
+    text = open(path, encoding="utf-8").read()
+    fm, body = {}, text
+    m = re.match(r"---\n(.*?)\n---\n?", text, re.S)
+    if m:
+        body = text[m.end():]
+        for line in m.group(1).splitlines():
+            k, _, v = line.partition(":")
+            fm[k.strip()] = v.strip().strip("\"'")
+    return fm, body
+
+
+KEY = r"[A-Z][A-Z0-9]+-\d+"
+CLOSED = ("done", "wontfix")
+LOG_KINDS = ("brief", "handoff", "evidence", "question", "owner-step", "reply", "note")
+JIRA_KNOWN = {"to do", "backlog", "in progress", "in review", "done"}
+
+
+def local_tickets(d):
+    repo = os.path.basename(d.rstrip("/"))
+    files = sorted(glob.glob(os.path.join(d, "*.md")))
+    files += sorted(f for f in glob.glob(os.path.join(os.path.dirname(d.rstrip("/")), "_shared", "*.md"))
+                    if front(f)[0].get("repo") == repo)
+    out = []
+    for f in files:
+        fm, body = front(f)
+        n = re.match(r"(\d+)", os.path.basename(f))
+        h = re.search(r"^# (.+)$", body, re.M)
+        sec = re.search(r"^## (?:Blocked by|Bloqueado por)[ \t]*\n(.*?)(?=^## |\Z)", body, re.M | re.S | re.I)
+        lead = re.findall(r"^[ \t]*(?:[-*][ \t]+)?((?:#?(?:%s|\d+)(?![\w-])[ \t,]*)+)" % KEY, sec.group(1) if sec else "", re.M)
+        rs = [r for run in lead for r in re.findall(r"#?(%s|\d+)" % KEY, run)]
+        out.append({"file": f, "num": n.group(1) if n else "?", "key": fm.get("key") or fm.get("jira") or "",
+                    "title": fm.get("title") or (h.group(1).strip() if h else os.path.basename(f)[:-3]),
+                    "status": fm.get("status", ""), "assignee": fm.get("assignee", ""), "jira_status": fm.get("jira_status", ""),
+                    "est": fm.get("estimate") or (re.search(r"\*\*Estimate:\*\*\s*(\d+)", body) or [0, "-"])[1],
+                    "keys": [r for r in rs if not r.isdigit()], "nums": [int(r) for r in rs if r.isdigit()]})
+    return out
+
+
+def resolve(ts, t, ref):
+    if isinstance(ref, str):
+        return [x for x in ts if x["key"] == ref]
+    same = [x for x in ts if x["num"].isdigit() and int(x["num"]) == ref]
+    own = [x for x in same if os.path.dirname(x["file"]) == os.path.dirname(t["file"])]
+    return own or same
+
+
+def refs(t):
+    return t["keys"] + t["nums"]
+
+
+def unblocking():
+    return [s.strip() for s in (read_settings().get("unblocking_statuses") or SETTINGS["unblocking_statuses"]).split(",")]
+
+
+def open_blockers(ts, t):
+    n, free = 0, unblocking()
+    for ref in refs(t):
+        hit = resolve(ts, t, ref)
+        n += len(hit) != 1 or hit[0]["status"] not in free
+    return n
+
+
+def odd_jira(t):
+    return t["jira_status"] and t["jira_status"].lower() not in JIRA_KNOWN
+
+
+def runnable(ts, t):
+    return t["status"] == "ready-for-agent" and not odd_jira(t) and not t["assignee"] and not open_blockers(ts, t)
+
+
+def local_role(ts, t):
+    """The one role this ticket is work for, None when it waits on something else."""
+    if odd_jira(t):
+        return None
+    if runnable(ts, t):
+        return "orchestrator"
+    if t["status"] in ("", "needs-triage"):
+        return "unlocker"
+    if t["status"] == "ready-for-human":
+        return WRANGLER
+    if t["status"] == "needs-info":
+        entry = last_entry(t)
+        kind = entry.split()[2] if entry else None
+        return {None: "unlocker", "reply": "unlocker", "question": WRANGLER}.get(kind)
+
+
+def local_counts(dirs, roles):
+    """Print how many tickets each role has, of the named roles when there are any, and return the counts."""
+    found = [local_role(ts, t) for ts in map(local_tickets, dirs) for t in ts]
+    counts = {r: found.count(r) for r in LOCAL_ROLES + (WRANGLER,) if r in found and (not roles or r in roles)}
+    for r, n in counts.items():
+        print("%s: %d ticket%s" % (r, n, "" if n == 1 else "s"))
+    return counts
+
+
+def check_local_roles(project, roles):
+    if "planner" in roles:
+        die("%s: a local project has no planner; its specs and tickets are written by the tracker's own tooling" % project)
+    for r in roles:
+        if r not in CREW_ROLES:
+            die("%s: no %s on a local project: its tickets carry no labels to pick by" % (project, r))
+
+
+def own_tracker():
+    d = tracker_dir()
+    if not d:
+        die("no local tracker for this repo (`tracker_dir_command` in caos settings)")
+    return os.path.abspath(d)
+
+
+def matching(ts, ref):
+    folder, _, num = ref.rpartition("/")
+    return [t for t in ts if (not folder and ref == t["key"])
+            or (folder in ("", os.path.basename(os.path.dirname(t["file"])))
+                and num.isdigit() and t["num"].isdigit() and int(num) == int(t["num"]))]
+
+
+def find_ticket(ts, ref, d):
+    hit = matching(ts, ref)
+    if len(hit) != 1:
+        die("%s: %s in %s" % (ref, "no such ticket of this repo" if not hit else "ambiguous, use <folder>/<number>", d))
+    return hit[0]
+
+
+@contextlib.contextmanager
+def tracker_lock(d):
+    p = subprocess.run(["git", "-C", d, "rev-parse", "--git-common-dir"], capture_output=True, text=True)
+    fd = os.open(os.path.join(d, p.stdout.strip()) if p.returncode == 0 else os.path.dirname(d), os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def with_field(text, key, value):
+    m = re.match(r"---\r?\n(.*?)^---", text, re.S | re.M)
+    if not m:
+        return "---\n%s: %s\n---\n%s" % (key, value, text)
+    new, n = re.subn(r"^%s:[^\r\n]*" % key, "%s: %s" % (key, value), m.group(1), flags=re.M)
+    if not n:
+        new += "%s: %s%s" % (key, value, "\r\n" if "\r\n" in m.group(0) else "\n")
+    return text[:m.start(1)] + new + text[m.end(1):]
+
+
+def read_text(path):
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+def write_text(path, text):
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+
+
+def commit_files(files, msg):
+    """Write {path: text} and commit only those paths; on failure put them back. Call with tracker_lock held."""
+    old = {p: read_text(p) if os.path.exists(p) else None for p in files}
+    git = ["git", "-C", os.path.dirname(next(iter(files)))]
+    for p, text in files.items():
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        write_text(p, text)
+    new = [p for p in files if not subprocess.run(git + ["ls-files", "--", p], capture_output=True, text=True).stdout]
+    r = subprocess.run(git + ["add", "-N", "--", *new], capture_output=True, text=True) if new else None
+    if not r or not r.returncode:
+        r = subprocess.run(git + ["commit", "-q", "-m", msg, "--", *files], capture_output=True, text=True)
+    if r.returncode:
+        if new:
+            subprocess.run(git + ["rm", "-q", "--cached", "--ignore-unmatch", "--", *new], capture_output=True)
+        for p, text in old.items():
+            os.remove(p) if text is None else write_text(p, text)
+        die("git commit failed in %s: %s" % (git[2], (r.stderr or r.stdout).strip()))
+
+
+def label(t):
+    return "#%s%s" % (t["num"], " " + t["key"] if t["key"] else "")
+
+
+def log_path(t):
+    return os.path.join(os.path.dirname(t["file"]), "log", os.path.basename(t["file"]))
+
+
+def local_ref(t):
+    return "%s/%s" % (os.path.basename(os.path.dirname(t["file"])), t["num"])
+
+
+def last_entry(t):
+    """The last entry of the ticket's log, its heading included; empty with no log."""
+    path = log_path(t)
+    text = read_text(path) if os.path.exists(path) else ""
+    heads = list(re.finditer(r"^## \d{4}-\d\d-\d\dT[\d:]+Z (?:%s) \S+$" % "|".join(LOG_KINDS), text, re.M))
+    return text[heads[-1].start():] if heads else ""
+
+
+def with_entry(t, kind, text):
+    path = log_path(t)
+    old = read_text(path).rstrip("\n") if os.path.exists(path) else ""
+    head = "## %s %s %s" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), kind, os.environ.get("CREW_ROLE") or "owner")
+    return "%s%s\n\n%s\n" % (old + "\n\n" if old else "", head, text)
+
+
+def ticket_log(ref, kind):
+    if kind not in LOG_KINDS:
+        die("kind must be one of %s; got %r" % (", ".join(LOG_KINDS), kind))
+    text = sys.stdin.read().strip("\r\n")
+    if not text.strip():
+        die("the entry is empty; pass its text on stdin")
+    d = own_tracker()
+    with tracker_lock(d):
+        t = find_ticket(local_tickets(d), ref, d)
+        commit_files({log_path(t): with_entry(t, kind, text)}, "Log %s: %s" % (label(t), kind))
+    print("#%s %s logged" % (t["num"], kind))
+
+
+def ticket_show(ref):
+    d = own_tracker()
+    t = find_ticket(local_tickets(d), ref, d)
+    out, log = read_text(t["file"]), log_path(t)
+    if os.path.exists(log):
+        out += ("" if out.endswith("\n") else "\n") + "\n" + read_text(log)
+    sys.stdout.write(out)
+
+
+def estimate_local(ref, value, why):
+    d = own_tracker()
+    with tracker_lock(d):
+        t = find_ticket(local_tickets(d), ref, d)
+        commit_files({t["file"]: with_field(read_text(t["file"]), "estimate", value),
+                      log_path(t): with_entry(t, "note", "Estimate %s. %s" % (value, why))},
+                     "Estimate %s: %s" % (label(t), value))
+    print("#%s estimate %s" % (t["num"], value))
+
+
+def set_ticket_status(t, status, verb):
+    """Call with tracker_lock held."""
+    path, cmd = t["file"], read_settings().get("tracker_status_command")
+    if cmd:
+        try:
+            p = subprocess.run(shlex.split(cmd) + [path, status], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        except OSError as e:
+            die("tracker_status_command: %s" % e)
+        if p.returncode or not os.path.isfile(path) or front(path)[0].get("status") != status:
+            why = "exited %d" % p.returncode if p.returncode else "exited 0 but the file does not hold the status"
+            die("#%s not set to %s: tracker_status_command %s\n%s" % (t["num"], status, why, (p.stdout + p.stderr).strip()))
+        return
+    text = read_text(path)
+    new = with_field(text, "status", status)
+    if new == text and not subprocess.run(["git", "-C", os.path.dirname(path), "status", "--porcelain", "--", path], capture_output=True, text=True).stdout:
+        return
+    commit_files({path: new}, "%s %s: status %s" % (verb, label(t), status))
+
+
+def ticket_set(ref, status):
+    if not re.fullmatch(r"\w[\w-]*", status):
+        die("status must be one word, got %r" % status)
+    d = own_tracker()
+    with tracker_lock(d):
+        t = find_ticket(local_tickets(d), ref, d)
+        set_ticket_status(t, status, "Set")
+    print("#%s status %s" % (t["num"], status))
+
+
+def check_claimable(ts, t):
+    if t["status"] != "ready-for-agent":
+        die("#%s is %s, not ready-for-agent" % (t["num"], t["status"] or "without a status"))
+    if odd_jira(t) or open_blockers(ts, t):
+        die("#%s is blocked (open blocker or board status %s); not claimed" % (t["num"], t["jira_status"] or "-"))
+
+
+def claim(ref, d=None):
+    d = d or own_tracker()
+    with tracker_lock(d):
+        ts = local_tickets(d)
+        t = find_ticket(ts, ref, d)
+        check_claimable(ts, t)
+        set_ticket_status(t, "in-progress", "Claim")
+    print("claimed #%s" % t["num"])
+
+
+def local_section(d):
+    ts = local_tickets(d)
+
+    def blocks_n(t):
+        return sum(1 for x in ts if x["status"] not in CLOSED
+                   and any(t in resolve(ts, x, r) for r in refs(x)))
+
+    def line(t, tail):
+        return "  #%s  %s%s  %s" % (t["num"], t["key"] + "  " if t["key"] else "", t["title"], tail)
+    run = [t for t in ts if runnable(ts, t)]
+    wait = [t for t in ts if t["status"] in ("ready-for-human", "needs-info") or (odd_jira(t) and t["status"] not in CLOSED)]
+    out = ["%s\nrunnable (%d)" % (os.path.basename(d.rstrip("/")), len(run))]
+    out += [line(t, "[%s]" % t["est"]) for t in run]
+    out.append("waiting on you (%d)" % len(wait))
+    out += [line(t, "(jira: %s)" % t["jira_status"] if odd_jira(t) else "(blocks %d)" % blocks_n(t)) for t in wait]
+    return len(run), len(wait), "\n".join(out)
+
+
+def open_issues(full):
+    owner, name = full.split("/", 1)
+    nodes, after = [], None
+    while True:
+        r = gql(REPO_Q, owner=owner, name=name, after=after)["repository"]["issues"]
+        nodes += r["nodes"]
+        if not r["pageInfo"]["hasNextPage"]:
+            return nodes
+        after = r["pageInfo"]["endCursor"]
+
+
+def estimate(body):
+    m = re.search(r"<!-- estimate -->\s*\*\*Estimate:\*\*\s*(\d+)", body or "")
+    return m.group(1) if m else "-"
+
+
+def blocks(i):
+    return sum(b["state"] == "OPEN" for b in i["blocking"]["nodes"])
+
+
+def summarize(full):
+    run, wait = [], []
+    for i in open_issues(full):
+        labels = [l["name"] for l in i["labels"]["nodes"]]
+        if ("ready-for-agent" in labels
+                and not any(b["state"] == "OPEN" for b in i["blockedBy"]["nodes"])
+                and not i["assignees"]["totalCount"]
+                and not i["closedByPullRequestsReferences"]["totalCount"]
+                and not i["subIssues"]["totalCount"]):
+            run.append(i)
+        if "ready-for-human" in labels or "needs-info" in labels:
+            wait.append(i)
+    wait.sort(key=lambda i: -blocks(i))
+    return run, wait
+
+
+def section(full, run, wait):
+    out = ["%s\nrunnable (%d)" % (full, len(run))]
+    out += ["  #%d  %s  [%s]" % (i["number"], i["title"], estimate(i["body"])) for i in run]
+    out.append("waiting on you (%d)" % len(wait))
+    out += ["  #%d  %s  (blocks %d)" % (i["number"], i["title"], blocks(i)) for i in wait]
+    return "\n".join(out)
+
+
+def pending(args):
+    if len(args) > 1 or (args and args[0].startswith("-") and args[0] != "--all"):
+        die(USAGE)
+    every = args == ["--all"]
+    if every:
+        names = [r["nameWithOwner"] for r in gql(VIEWER_Q)["viewer"]["repositories"]["nodes"]]
+    elif args:
+        n = args[0]
+        names = [n if "/" in n else "%s/%s" % (gql(VIEWER_Q)["viewer"]["login"], n)]
+    else:
+        names = [current_repo()]
+    secs, tr, tw = [], 0, 0
+    for n in names:
+        run, wait = summarize(n)
+        if every and not (run or wait):
+            continue
+        secs.append((len(run), section(n, run, wait)))
+        tr, tw = tr + len(run), tw + len(wait)
+    root = read_settings().get("tracker_root")
+    if root:
+        root = os.path.expanduser(root)
+    elif every:
+        mine = tracker_dir()
+        root = os.path.dirname(mine) if mine else None
+    for d in sorted(glob.glob(os.path.join(root, "*", ""))) if every and root else []:
+        if not os.path.basename(d.rstrip("/")).startswith("_"):
+            r, w, text = local_section(d)
+            if r or w:
+                secs.append((r, text))
+                tr, tw = tr + r, tw + w
+    secs.sort(key=lambda s: -s[0])
+    out = [s for _, s in secs]
+    if every:
+        out.append("total: %d runnable, %d waiting on you, %d repos" % (tr, tw, len(secs)))
+    print("\n".join(out))
+
+
+def resolve_ref(ref, owner=None):
+    m = re.fullmatch(r"(?:(?:([\w.-]+)/)?([\w.-]+))?#(\d+)|(\d+)", ref)
+    if not m:
+        die("bad ref %r; use #N, N, repo#N or owner/repo#N" % ref)
+    if m.group(4):
+        return current_repo(), m.group(4)
+    if m.group(2):
+        return "%s/%s" % (m.group(1) or owner or current_repo().split("/")[0], m.group(2)), m.group(3)
+    return current_repo(), m.group(3)
+
+
+def get_issue(full, num):
+    owner, name = full.split("/", 1)
+    r = gql(ISSUE_Q, owner=owner, name=name, number=int(num))["repository"]
+    return dict(r["issue"], repo=r["nameWithOwner"], repo_id=r["id"], ref="%s#%s" % (full, num))
+
+
+def estimate_cmd(args):
+    if len(args) != 3:
+        die(USAGE)
+    ref, value, why = args[0], args[1], " ".join(args[2].split())
+    if value not in ("1", "2", "3", "5", "8"):
+        die("estimate must be 1, 2, 3, 5 or 8, got %r" % value)
+    if not why:
+        die("rationale must not be empty")
+    if "#" not in ref and (local_fallback() if ref.isdigit() else tracker_dir()):
+        return estimate_local(ref, value, why)
+    full, num = resolve_ref(ref)
+    preflight()
+    i = get_issue(full, num)
+    if i["state"] != "OPEN":
+        die("%s#%s is closed" % (full, num))
+    if i["subIssues"]["totalCount"]:
+        die("%s#%s has sub-issues; estimate its leaf issues" % (full, num))
+    line = "%s**Estimate:** %s. %s" % (ESTIMATE, value, why)
+    body = i["body"] or ""
+    if ESTIMATE in body:
+        body = re.sub(r"^.*<!-- estimate -->.*$", lambda _: line, body, count=1, flags=re.M)
+    else:
+        body = (body.rstrip("\n") + "\n\n" if body.strip() else "") + line
+    gh("api", "-X", "PATCH", "repos/%s/issues/%s" % (full, num), "-f", "body=" + body)
+    for it in i["projectItems"]["nodes"]:
+        if not it["project"]["closed"]:
+            f = get_project(it["project"]["id"])["fields"].get("Estimate")
+            if f:
+                set_value(it["project"]["id"], it["id"], f["id"], {"number": int(value)})
+    print("%s#%s estimate %s" % (full, num, value))
+
+
+def config_path():
+    return os.environ.get("CAOS_CONFIG") or os.path.expanduser("~/.config/caos/settings")
+
+
+def read_settings():
+    found = {}
+    try:
+        lines = open(config_path()).read().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        k, eq, v = line.partition("=")
+        if eq and not line.lstrip().startswith("#"):
+            found[k.strip()] = v.strip()
+    return found
+
+
+def settings_cmd():
+    found = read_settings()
+    for k in found:
+        if k not in SETTINGS:
+            print("caos: unknown setting %r in %s" % (k, config_path()), file=sys.stderr)
+    for k, default in SETTINGS.items():
+        print("%s = %s" % (k, found.get(k) or default or "(unset)"))
+
+
+def gql(q, **v):
+    out = json.loads(gh("api", "graphql", "--input", "-", input=json.dumps({"query": q, "variables": v})))
+    if out.get("errors"):
+        die("; ".join(e.get("message", str(e)) for e in out["errors"]))
+    return out["data"]
+
+
+def rest(method, path, body):
+    return json.loads(gh("api", "-X", method, path, "--input", "-", input=json.dumps(body)) or "null")
+
+
+def gql_pages(q, *path, **v):
+    nodes, after = [], None
+    while True:
+        page = gql(q, after=after, **v)
+        for k in path:
+            page = page[k]
+        nodes += page["nodes"]
+        if not page["pageInfo"]["hasNextPage"]:
+            return nodes
+        after = page["pageInfo"]["endCursor"]
+
+
+Q_OWNER = """query Owner($owner:String!,$name:String!){repositoryOwner(login:$owner){id}repository(owner:$owner,name:$name){id}}"""
+Q_PROJECT = """query Project($id:ID!){node(id:$id){...on ProjectV2{id number title closed url
+fields(first:50){nodes{...on ProjectV2FieldCommon{id name dataType}...on ProjectV2SingleSelectField{options{id name color description}}}}
+repositories(first:100){nodes{id nameWithOwner}}}}}"""
+Q_ITEMS = """query Items($id:ID!,$after:String){node(id:$id){...on ProjectV2{items(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{id
+estimate:fieldValueByName(name:"Estimate"){...on ProjectV2ItemFieldNumberValue{number}}
+status:fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name}}
+content{...on Issue{id number title state parent{id} subIssues{totalCount} repository{nameWithOwner}}}}}}}}"""
+Q_PROJECTS = """query Projects($owner:String!,$after:String){repositoryOwner(login:$owner){...on ProjectV2Owner{
+projectsV2(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{id number title closed}}}}}"""
+M_CREATE_PROJECT = """mutation CreateProject($ownerId:ID!,$title:String!,$repositoryId:ID){createProjectV2(input:{ownerId:$ownerId,title:$title,repositoryId:$repositoryId}){projectV2{id number title url}}}"""
+M_UPDATE_FIELD = """mutation UpdateField($fieldId:ID!,$options:[ProjectV2SingleSelectFieldOptionInput!]){updateProjectV2Field(input:{fieldId:$fieldId,singleSelectOptions:$options}){projectV2Field{...on ProjectV2FieldCommon{id}}}}"""
+M_CREATE_FIELD = """mutation CreateField($projectId:ID!,$name:String!){createProjectV2Field(input:{projectId:$projectId,dataType:NUMBER,name:$name}){projectV2Field{...on ProjectV2FieldCommon{id}}}}"""
+M_ADD_ITEM = """mutation AddItem($projectId:ID!,$contentId:ID!){addProjectV2ItemById(input:{projectId:$projectId,contentId:$contentId}){item{id}}}"""
+M_LINK_REPO = """mutation LinkRepo($projectId:ID!,$repositoryId:ID!){linkProjectV2ToRepository(input:{projectId:$projectId,repositoryId:$repositoryId}){repository{id}}}"""
+M_DELETE_ITEM = """mutation DeleteItem($projectId:ID!,$itemId:ID!){deleteProjectV2Item(input:{projectId:$projectId,itemId:$itemId}){deletedItemId}}"""
+M_CLOSE_PROJECT = """mutation CloseProject($projectId:ID!){updateProjectV2(input:{projectId:$projectId,closed:true}){projectV2{id}}}"""
+M_SET_VALUE = """mutation SetValue($projectId:ID!,$itemId:ID!,$fieldId:ID!,$value:ProjectV2FieldValue!){updateProjectV2ItemFieldValue(input:{projectId:$projectId,itemId:$itemId,fieldId:$fieldId,value:$value}){projectV2Item{id}}}"""
+
+
+def get_project(pid):
+    p = gql(Q_PROJECT, id=pid)["node"]
+    return dict(p, fields={f["name"]: f for f in p["fields"]["nodes"] if f},
+                repositories={r["nameWithOwner"]: r["id"] for r in p["repositories"]["nodes"]})
+
+
+def set_value(pid, item, field, value):
+    gql(M_SET_VALUE, projectId=pid, itemId=item, fieldId=field, value=value)
+
+
+def hub_repo():
+    h = read_settings().get("hub")
+    if not h:
+        die("no hub configured; set `hub = <owner/repo>` in %s" % config_path())
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", h):
+        die("hub must be <owner/repo>, got %r" % h)
+    return h
+
+
+def marker(slug):
+    return "<!-- initiative: %s -->" % slug
+
+
+def find_initiative(hub, slug):
+    pages = json.loads(gh("api", "--paginate", "--slurp", "repos/%s/issues?state=open&per_page=100" % hub))
+    hit = next((i for pg in pages for i in pg if "pull_request" not in i and marker(slug) in (i.get("body") or "")), None)
+    return hit and "%s#%d" % (hub, hit["number"])
+
+
+def hub_new(hub, slug, title, body):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
+        die("slug must be lowercase letters, digits and dashes: %s" % slug)
+    if find_initiative(hub, slug):
+        die("initiative %s already exists" % slug)
+    owner, name = hub.split("/")
+    ids = gql(Q_OWNER, owner=owner, name=name)
+    text = "%s\n\n%s" % (body.rstrip(), marker(slug)) if body.strip() else marker(slug)
+    num = rest("POST", "repos/%s/issues" % hub, {"title": title, "body": text})["number"]
+    created = gql(M_CREATE_PROJECT, ownerId=ids["repositoryOwner"]["id"], title=title,
+                  repositoryId=ids["repository"]["id"])["createProjectV2"]["projectV2"]
+    status = get_project(created["id"])["fields"]["Status"]
+    have = {o["name"].lower(): o for o in status.get("options", [])}
+    options = [dict({"id": have[s.lower()]["id"]} if s.lower() in have else {}, name=s,
+                    color=STATUS_COLORS[s], description="") for s in STATUSES]
+    gql(M_UPDATE_FIELD, fieldId=status["id"], options=options)
+    gql(M_CREATE_FIELD, projectId=created["id"], name="Estimate")
+    gql(M_ADD_ITEM, projectId=created["id"], contentId=get_issue(hub, num)["id"])
+    return "%s#%d" % (hub, num), created["url"]
+
+
+def project_items(pid):
+    return gql_pages(Q_ITEMS, "node", "items", id=pid)
+
+
+def hub_roots(hub, items):
+    return [i["content"] for i in items if i.get("content")
+            and i["content"]["repository"]["nameWithOwner"] == hub and not i["content"].get("parent")]
+
+
+def initiative_project(hub, parent):
+    if parent["repo"] != hub:
+        die("%s is not an initiative: initiative parents live in %s" % (parent["ref"], hub))
+    ps = [n["project"] for n in parent["projectItems"]["nodes"] if not n["project"]["closed"]]
+    if len(ps) > 1:
+        ps = [p for p in ps if p["title"] == parent["title"]]
+    if len(ps) != 1:
+        die("%s is not an initiative: it is on %d matching open Projects" % (parent["ref"], len(ps)))
+    return get_project(ps[0]["id"])
+
+
+def check_room(parent, issue):
+    over = parent["subIssues"]["totalCount"] + 1 - SUB_ISSUE_CAP
+    if over <= 0 or (issue["parent"] and issue["parent"]["id"] == parent["id"]):
+        return []
+    full = "%s is full: GitHub caps a parent at %d sub-issues" % (parent["ref"], SUB_ISSUE_CAP)
+    if marker(CATCH_ALL) not in (parent["body"] or ""):
+        die(full)
+    closed = sorted((c for c in parent["subIssues"]["nodes"] if c["state"] == "CLOSED"), key=lambda c: c["closedAt"])
+    if len(closed) < over:
+        die("%s, and too few of them are closed to make room" % full)
+    return closed[:over]
+
+
+def unlink(full, num, database_id):
+    rest("DELETE", "repos/%s/issues/%s/sub_issue" % (full, num), {"sub_issue_id": database_id})
+
+
+def hub_add(hub, ref, parent_ref):
+    owner = hub.split("/")[0]
+    parent_ref = parent_ref or find_initiative(hub, CATCH_ALL) or hub_new(hub, CATCH_ALL, "Maintenance", "")[0]
+    parent, issue = get_issue(*resolve_ref(parent_ref, owner)), get_issue(*resolve_ref(ref, owner))
+    project = initiative_project(hub, parent)
+    cur = issue["parent"]
+    if cur and cur["id"] != parent["id"]:
+        die("%s is already a sub-issue of %s#%s" % (issue["ref"], cur["repository"]["nameWithOwner"], cur["number"]))
+    done = []
+    for c in check_room(parent, issue):
+        unlink(parent["repo"], parent["number"], c["databaseId"])
+        print("%s#%d: detached from %s" % (c["repository"]["nameWithOwner"], c["number"], parent["ref"]), flush=True)
+    if not cur:
+        rest("POST", "repos/%s/issues/%s/sub_issues" % (parent["repo"], parent["number"]), {"sub_issue_id": issue["databaseId"]})
+        done.append("sub-issue of %s" % parent["ref"])
+    item = next((n["id"] for n in issue["projectItems"]["nodes"] if n["project"]["id"] == project["id"]), None)
+    if not item:
+        item = gql(M_ADD_ITEM, projectId=project["id"], contentId=issue["id"])["addProjectV2ItemById"]["item"]["id"]
+        set_status(project, item, "Todo")
+        done.append("added to Project %s" % project["title"])
+    if issue["repo"] not in project["repositories"]:
+        gql(M_LINK_REPO, projectId=project["id"], repositoryId=issue["repo_id"])
+    return issue["ref"], done
+
+
+def set_status(project, item, name):
+    opt = next((o for o in project["fields"]["Status"]["options"] if o["name"] == name), None)
+    if not opt:
+        die("Project %s has no Status option %s" % (project["title"], name))
+    set_value(project["id"], item, project["fields"]["Status"]["id"], {"singleSelectOptionId": opt["id"]})
+
+
+def hub_status(hub, ref, state):
+    names = {s.lower().replace(" ", "-"): s for s in STATUSES}
+    if state not in names:
+        die("state must be one of %s, got %s" % ("|".join(names), state))
+    issue = get_issue(*resolve_ref(ref, hub.split("/")[0]))
+    found = [(n, get_project(n["project"]["id"])) for n in issue["projectItems"]["nodes"] if not n["project"]["closed"]]
+    found = [(n, p) for n, p in found if hub_roots(hub, project_items(p["id"]))]
+    if len(found) != 1:
+        die("%s is on %d initiative Projects; expected exactly one" % (issue["ref"], len(found)))
+    set_status(found[0][1], found[0][0]["id"], names[state])
+    print("%s: Status %s" % (issue["ref"], names[state]))
+
+
+def hub_ls(hub):
+    for p in gql_pages(Q_PROJECTS, "repositoryOwner", "projectsV2", owner=hub.split("/")[0]):
+        if p["closed"]:
+            continue
+        items = project_items(p["id"])
+        roots = hub_roots(hub, items)
+        if not roots:
+            continue
+        root = next((r for r in roots if r["title"] == p["title"]), roots[0])
+        pts = [(i["estimate"]["number"], i["content"]["state"] == "CLOSED" or (i["status"] or {}).get("name") == "Done")
+               for i in items if i.get("content") and i["content"]["id"] != root["id"] and i.get("estimate")
+               and not i["content"]["subIssues"]["totalCount"]]
+        n = lambda x: int(x) if float(x).is_integer() else x
+        print("%s#%d  %s/%s  %s" % (hub, root["number"], n(sum(v for v, d in pts if d)), n(sum(v for v, _ in pts)), p["title"]))
+
+
+def initiative_items(hub, issue, skip=None):
+    out = []
+    for n in issue["projectItems"]["nodes"]:
+        pr = n["project"]
+        if not pr["closed"] and pr["id"] != skip:
+            items = project_items(pr["id"])
+            if hub_roots(hub, items):
+                out.append((pr, n["id"], next(i for i in items if i["id"] == n["id"])))
+    return out
+
+
+def descendants(issue):
+    for c in issue["subIssues"]["nodes"]:
+        child = get_issue(c["repository"]["nameWithOwner"], c["number"])
+        yield child
+        yield from descendants(child)
+
+
+def ensure_item(project, issue):
+    for n in issue["projectItems"]["nodes"]:
+        if n["project"]["id"] == project["id"]:
+            return n["id"]
+    if issue["repo"] not in project["repositories"]:
+        gql(M_LINK_REPO, projectId=project["id"], repositoryId=issue["repo_id"])
+        project["repositories"][issue["repo"]] = issue["repo_id"]
+    return gql(M_ADD_ITEM, projectId=project["id"], contentId=issue["id"])["addProjectV2ItemById"]["item"]["id"]
+
+
+def hub_move(hub, ref, parent_arg):
+    owner = hub.split("/")[0]
+    parent_ref = parent_arg
+    if "#" not in parent_arg and "/" not in parent_arg:
+        parent_ref = find_initiative(hub, parent_arg) or die("no initiative %s in %s" % (parent_arg, hub))
+    parent, issue = get_issue(*resolve_ref(parent_ref, owner)), get_issue(*resolve_ref(ref, owner))
+    project = initiative_project(hub, parent)
+    if issue["repo"] == hub and re.search(r"<!-- initiative: [a-z0-9-]+ -->", issue["body"] or ""):
+        die("%s is an initiative; it stays on its own Project" % issue["ref"])
+    plan = []
+    for i in [issue, *descendants(issue)]:
+        old = initiative_items(hub, i, project["id"])
+        if len(old) > 1:
+            die("%s is on %d initiative Projects: %s" % (i["ref"], len(old), ", ".join(p["title"] for p, _, _ in old)))
+        plan.append((i, old))
+        for _, _, it in old:
+            if it["estimate"] and "Estimate" not in project["fields"]:
+                die("Project %s has no Estimate field" % project["title"])
+            name = (it["status"] or {}).get("name")
+            if name and name not in [o["name"] for o in project["fields"]["Status"]["options"]]:
+                die("Project %s has no Status option %s (%s)" % (project["title"], name, i["ref"]))
+    check_room(parent, issue)
+    cur = issue["parent"]
+    if cur and cur["id"] != parent["id"]:
+        unlink(cur["repository"]["nameWithOwner"], cur["number"], issue["databaseId"])
+    hub_add(hub, ref, parent_ref)
+    project = get_project(project["id"])
+    done = []
+    for i, old in plan:
+        i = get_issue(*resolve_ref(i["ref"]))
+        item = ensure_item(project, i)
+        for pr, old_id, it in old:
+            if it["estimate"]:
+                set_value(project["id"], item, project["fields"]["Estimate"]["id"], {"number": it["estimate"]["number"]})
+            if it["status"]:
+                set_status(project, item, it["status"]["name"])
+            gql(M_DELETE_ITEM, projectId=pr["id"], itemId=old_id)
+            done.append("%s moved from Project %s" % (i["ref"], pr["title"]))
+    return issue["ref"], parent["ref"], done
+
+
+def hub_dir():
+    d = read_settings().get("hub_dir")
+    if not d:
+        die("no hub clone configured; set `hub_dir = <path>` in %s" % config_path())
+    return d
+
+
+def backup_dir(out):
+    return out or os.path.join(hub_dir(), "backup")
+
+
+def hub_backup(hub, out):
+    out = backup_dir(out)
+    os.makedirs(out, exist_ok=True)
+    written = []
+    for p in gql_pages(Q_PROJECTS, "repositoryOwner", "projectsV2", owner=hub.split("/")[0]):
+        items = project_items(p["id"])
+        if p["closed"] or not hub_roots(hub, items):
+            continue
+        rows = sorted(({"ref": "%s#%d" % (i["content"]["repository"]["nameWithOwner"], i["content"]["number"]),
+                        "title": i["content"]["title"], "state": i["content"]["state"],
+                        "status": (i["status"] or {}).get("name"), "estimate": (i["estimate"] or {}).get("number")}
+                       for i in items if i.get("content")), key=lambda r: r["ref"])
+        path = os.path.join(out, "project-%d.json" % p["number"])
+        with open(path, "w") as f:
+            json.dump({"project": {"id": p["id"], "number": p["number"], "title": p["title"]}, "items": rows}, f, indent=2)
+            f.write("\n")
+        written.append(path)
+    return written
+
+
+def hub_close(hub, target):
+    clone = hub_dir()
+    if target == CATCH_ALL:
+        die("%s is the standing initiative and is never closed" % CATCH_ALL)
+    ref = target if "#" in target or "/" in target else find_initiative(hub, target)
+    if not ref:
+        die("no open initiative %s in %s" % (target, hub))
+    parent = get_issue(*resolve_ref(ref, hub.split("/")[0]))
+    if marker(CATCH_ALL) in (parent["body"] or ""):
+        die("%s is the standing initiative and is never closed" % CATCH_ALL)
+    project = initiative_project(hub, parent)
+    open_subs = [c for c in parent["subIssues"]["nodes"] if c["state"] == "OPEN"]
+    if open_subs:
+        die("%s has %d open sub-issue(s): %s" % (parent["ref"], len(open_subs), ", ".join(
+            "%s#%d" % (c["repository"]["nameWithOwner"], c["number"]) for c in open_subs)))
+    hub_backup(hub, None)
+    git = lambda *a: subprocess.run(["git", "-C", clone, *a], capture_output=True, text=True)
+    steps = [git("add", "--", "backup")]
+    if git("diff", "--cached", "--quiet", "--", "backup").returncode:
+        steps.append(git("commit", "-q", "-m", "[CHORE] Backup at close of %s" % project["title"], "--only", "--", "backup"))
+    steps.append(git("push", "-q", "origin", "HEAD"))
+    bad = next((p for p in steps if p.returncode), None)
+    if bad:
+        die("backup in %s failed, nothing closed: %s" % (clone, bad.stderr.strip()))
+    rest("PATCH", "repos/%s/issues/%d" % (hub, parent["number"]), {"state": "closed", "state_reason": "completed"})
+    gql(M_CLOSE_PROJECT, projectId=project["id"])
+    return parent["ref"], project["title"]
+
+
+def hub_cmd(args):
+    hub = hub_repo()
+    verb, rest_args = (args or [""])[0], args[1:]
+    if verb == "ls" and not rest_args:
+        preflight()
+        return hub_ls(hub)
+    if verb == "status" and len(rest_args) == 2:
+        preflight()
+        return hub_status(hub, *rest_args)
+    if verb == "add":
+        parent = None
+        if "--parent" in rest_args:
+            i = rest_args.index("--parent")
+            parent = rest_args[i + 1] if i + 1 < len(rest_args) else die("--parent needs a ref")
+            del rest_args[i:i + 2]
+        if len(rest_args) != 1:
+            die(USAGE)
+        preflight()
+        ref, done = hub_add(hub, rest_args[0], parent)
+        return print("%s: %s" % (ref, "; ".join(done) or "already in place"))
+    if verb == "move":
+        if len(rest_args) != 3 or rest_args[1] != "--parent":
+            die(USAGE)
+        preflight()
+        ref, parent, done = hub_move(hub, rest_args[0], rest_args[2])
+        return print("%s: %s" % (ref, "; ".join(done) or "already in place"))
+    if verb == "backup":
+        if rest_args[:1] not in ([], ["--out"]) or len(rest_args) == 1 or len(rest_args) > 2:
+            die(USAGE)
+        out = backup_dir(rest_args[1] if rest_args else None)
+        preflight()
+        return print("\n".join(hub_backup(hub, out)))
+    if verb == "close":
+        if len(rest_args) != 1:
+            die(USAGE)
+        preflight()
+        ref, title = hub_close(hub, rest_args[0])
+        return print("%s: backed up and pushed; closed issue and Project %s" % (ref, title))
+    if verb == "new":
+        body = ""
+        if "--body-file" in rest_args:
+            i = rest_args.index("--body-file")
+            path = rest_args[i + 1] if i + 1 < len(rest_args) else die("--body-file needs a path")
+            body = sys.stdin.read() if path == "-" else open(path).read()
+            del rest_args[i:i + 2]
+        if len(rest_args) != 2:
+            die(USAGE)
+        preflight()
+        print("%s  %s" % hub_new(hub, *rest_args, body=body))
+        return
+    die(USAGE)
+
+
+CREW_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "crew"))
+TEMPLATES = os.path.join(CREW_DIR, "templates")
+CREW_ROLES = ("orchestrator", "operator", "unlocker", "planner", "worker")
+UP_ROLES = CREW_ROLES[:4]
+LOCAL_ROLES = ("orchestrator", "operator", "unlocker")
+WRANGLER = "wrangler"
+NO_WORK = "%s: no ticket here is work for a role; nothing for a crew to start"
+AGENT_DOCS = ("issue-tracker", "triage-labels", "domain")
+PILOT = ("PILOT RUN: until the owner types a release in this chat, do only your first unit of work, then report and wait. "
+         "Units: orchestrator, one ticket dispatched and closed, the smallest startable one; operator, one ticket to closed or "
+         "handed off; unlocker, one ticket to an outcome; planner, one round of questions answered and recorded. A peer cannot lift this.")
+LOCAL_PILOT = ("PILOT RUN: until the owner types a release in this chat, do only your first unit of work, then report and wait. "
+               "Units: orchestrator, one ticket dispatched and taken to in-review, the smallest startable one; operator, one ticket to "
+               "in-review or handed off; unlocker, one ticket to an outcome. A peer cannot lift this.")
+
+
+def second_operator():
+    v = read_settings().get("second_operator")
+    if not v:
+        return None
+    m = re.fullmatch(r'([A-Za-z][\w-]*):([^\s"`$\\][^"`$\\]*):(~?/.+)', v)
+    if not m:
+        die("second_operator: expected <name>:<label>:<config dir>, the directory absolute or under ~/, got %r" % v)
+    return {"role": "operator-" + m.group(1), "label": m.group(2).strip(), "dir": os.path.expanduser(m.group(3))}
+
+
+def up_roles():
+    second = second_operator()
+    return UP_ROLES + ((second["role"],) if second else ())
+
+
+def project_roles(p):
+    return LOCAL_ROLES if p["trackers"] else up_roles()
+
+
+def start_roles():
+    return up_roles() + (WRANGLER,)
+
+
+def crew_of(title):
+    m = re.fullmatch(r"(.+?)-(%s)" % "|".join(up_roles()), title)
+    return m and m.group(1)
+
+
+def has_label(issue, label):
+    return label.lower() in [l["name"].lower() for l in issue["labels"]["nodes"]]
+
+
+def projects_dir():
+    return os.environ.get("CAOS_PROJECTS") or os.path.expanduser("~/.config/caos/projects")
+
+
+def parse_profile(path):
+    fields, sections, cur = {}, {}, None
+    for line in open(path).read().splitlines():
+        if line.startswith("## "):
+            cur = sections.setdefault(line[3:].strip(), [])
+        elif cur is not None:
+            cur.append(line)
+        else:
+            m = re.match(r"([A-Z_]+): *(.*)$", line)
+            if m:
+                fields[m.group(1)] = m.group(2).strip()
+    return fields, {k: "\n".join(v).strip() for k, v in sections.items()}
+
+
+def default_owner(why):
+    try:
+        return current_repo().split("/")[0]
+    except SystemExit:
+        die("%s: set OWNER in its profile or write owner/repo" % why)
+
+
+def profiles():
+    d = projects_dir()
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if f.endswith(".md"):
+            yield (f[:-3],) + parse_profile(os.path.join(d, f))
+
+
+def clone_paths(fields, *keys):
+    return [os.path.realpath(os.path.expanduser(r)) for k in keys or ("REPOS",) for r in fields.get(k, "").split() if r[0] in "/~"]
+
+
+def names_clone(arg, d):
+    """Whether arg, which names no profile, is the name of the current clone or of its tracker folder d."""
+    return not os.path.isfile(os.path.join(projects_dir(), arg + ".md")) and arg in map(os.path.basename, (here_root(), d.rstrip("/")))
+
+
+def profile_here():
+    """The local profile that lists the current clone; None where the project is the GitHub repo."""
+    here = here_root()
+    if not here:
+        return None
+    hit = [n for n, fields, _ in profiles() if here in clone_paths(fields)]
+    if len(hit) > 1:
+        die("%s is listed by several profiles (%s); name one" % (here, ", ".join(hit)))
+    if not hit and local_fallback():
+        die("no profile lists %s: write %s with the line `REPOS: %s`" % (here, os.path.join(projects_dir(), os.path.basename(here) + ".md"), here))
+    return hit[0] if hit else None
+
+
+def wrangler_home(name, fields):
+    cfg = fields.get("CONFIG_DIR") or read_settings().get("claude_config_dir") or "~/.claude"
+    return fields.get("WRANGLER") or name.replace(".", "-"), os.path.realpath(os.path.expanduser(cfg))
+
+
+def local_wranglers():
+    """The names of the local profiles that each local wrangler covers, by the title of its session."""
+    out = {}
+    for n, fields, _ in profiles():
+        if clone_paths(fields):
+            out.setdefault("%s-%s" % (WRANGLER, wrangler_home(n, fields)[0]), []).append(n)
+    return out
+
+
+def is_wrangler(arg):
+    return arg == WRANGLER or str(arg).startswith(WRANGLER + "-") and arg in local_wranglers()
+
+
+def wrangler_projects(title):
+    out = [load_project(n) for n in local_wranglers()[title]]
+    for why in filter(None, (config_fault(p["fields"]) for p in out)):
+        die(why)
+    return out
+
+
+def config_fault(fields):
+    cfg = os.path.expanduser(fields.get("CONFIG_DIR", ""))
+    if cfg and not (os.path.isabs(cfg) and os.path.isdir(cfg)):
+        return "CONFIG_DIR %s is not a directory (absolute or under ~/)" % cfg
+
+
+def local_project(name, fields):
+    """The trackers of a profile whose REPOS are clones, as (tracker folder, clone) pairs; None for a GitHub profile."""
+    clones = list(dict.fromkeys(clone_paths(fields)))
+    if not clone_paths(fields, "REPOS", "SHARED"):
+        return None
+    if len(clone_paths(fields)) != len(fields["REPOS"].split()):
+        die("%s: its profile mixes paths of local clones with GitHub repos; a project is one or the other" % name)
+    for k in ("SHARED", "INITIATIVE"):
+        if fields.get(k):
+            die("%s: %s does not go with REPOS that are paths of local clones" % (name, k))
+    branch = fields.get("BRANCH")
+    if branch and "{num}" not in branch and "{key}" not in branch:
+        die("%s: BRANCH needs {num} or {key}, got %r" % (name, branch))
+    wrangler, cfg = wrangler_home(name, fields)
+    if not re.fullmatch(r"[A-Za-z0-9][\w.-]*", wrangler):
+        die("%s: WRANGLER must be one word, got %r" % (name, wrangler))
+    for n, other, _ in profiles():
+        w, c = wrangler_home(n, other)
+        if n != name and clone_paths(other) and w == wrangler and c != cfg:
+            die("%s: shares the wrangler %s with the profile %s, so both need the same CONFIG_DIR" % (name, wrangler, n))
+    found = {}
+    for c in clones:
+        d = tracker_dir(c) if os.path.isdir(c) else None
+        if not d:
+            die("%s: %s %s" % (name, c, "has no tracker folder (`tracker_dir_command` in caos settings)" if os.path.isdir(c) else "does not exist"))
+        found.setdefault(os.path.abspath(d), c)
+    return list(found.items())
+
+
+def load_project(arg):
+    fields, sections = {}, {}
+    if arg is None:
+        arg = profile_here()
+    if arg is None:
+        full = current_repo()
+        project, repos, name = full, [full], full.split("/")[1]
+    else:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)?", arg):
+            die("not a project: %s" % arg)
+        path = os.path.join(projects_dir(), arg + ".md")
+        if "/" not in arg and os.path.isfile(path):
+            fields, sections = parse_profile(path)
+            project, repos, name = arg, fields.get("REPOS", "").split(), arg
+            if not repos:
+                die("%s: no REPOS in its profile" % arg)
+        else:
+            d = None if "/" in arg else local_fallback()
+            if d and names_clone(arg, d):
+                return load_project(None)
+            full = arg if "/" in arg else "%s/%s" % (default_owner(arg), arg)
+            project, repos, name = full, [full], full.split("/")[1]
+    base = {"project": project, "name": name.replace(".", "-"), "fields": fields, "sections": sections}
+    trackers = local_project(project, fields)
+    if trackers:
+        return dict(base, repos=[c for _, c in trackers], shared=[], trackers=trackers)
+    owner = fields.get("OWNER")
+
+    def full(r):
+        return r if "/" in r else "%s/%s" % (owner or default_owner(project), r)
+    return dict(base, repos=[full(r) for r in repos], shared=[full(r) for r in fields.get("SHARED", "").split()], full=full, trackers=None)
+
+
+def other_crews(p):
+    out = []
+    d = projects_dir()
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if not f.endswith(".md") or f[:-3] == p["project"]:
+            continue
+        fields, _ = parse_profile(os.path.join(d, f))
+        mine = fields.get("INITIATIVE")
+        theirs = [r if "/" in r else "%s/%s" % (fields.get("OWNER") or default_owner(f[:-3]), r) for r in fields.get("SHARED", "").split()]
+        if mine and set(theirs) & set(p["repos"]):
+            out.append("%s (crew %s)" % (mine, f[:-3]))
+    return out
+
+
+def wrangler_scope():
+    out, d = [], projects_dir()
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if not f.endswith(".md"):
+            continue
+        fields, _ = parse_profile(os.path.join(d, f))
+        if clone_paths(fields):
+            continue
+        for r in (fields.get("REPOS", "") + " " + fields.get("SHARED", "")).split():
+            if "/" not in r and not fields.get("OWNER"):
+                die("%s: set OWNER in its profile or write owner/repo" % f[:-3])
+            out.append(r if "/" in r else "%s/%s" % (fields["OWNER"], r))
+    if not out:
+        die("no project profile in %s names a repo: the wrangler covers the REPOS and SHARED of every profile" % d)
+    return list(dict.fromkeys(out))
+
+
+def fingerprinter(arg):
+    """A function that takes the fingerprint of what the project or the wrangler covers."""
+    if arg != WRANGLER and is_wrangler(arg):
+        dirs = list(dict.fromkeys(d for p in wrangler_projects(arg) for d, _ in p["trackers"]))
+        return lambda: local_fingerprint(dirs)
+    p = None if arg == WRANGLER else load_project(arg)
+    if p and p["trackers"]:
+        return lambda: local_fingerprint([d for d, _ in p["trackers"]])
+    repos = p["repos"] + p["shared"] if p else wrangler_scope()
+    preflight()
+    return lambda: fingerprint(repos)
+
+
+def template(name):
+    return open(os.path.join(TEMPLATES, name + ".md")).read().rstrip("\n")
+
+
+def print_part(out, part):
+    first, _, rest = out.partition("\n")
+    print({"open": first + "\n", "body": rest + "\n"}.get(part, out + "\n"), end="")
+
+
+def wrangler_prompt(part, title):
+    if title == WRANGLER:
+        out = template(WRANGLER).replace("@@REPOS@@", " ".join(wrangler_scope()))
+    else:
+        clones = ["- %s: %s (project %s)" % (os.path.basename(d), c, p["project"]) for p in wrangler_projects(title) for d, c in p["trackers"]]
+        out = template("local-wrangler").replace("@@CLONES@@", "\n".join(clones)).replace("@@WRANGLER@@", title)
+    out = out.replace("@@CREW@@", "caos crew")
+    opening = read_settings().get("wrangler_opening")
+    print_part(opening + " " + out if opening else out, part)
+
+
+def crew_prompt(role, arg, part, pilot):
+    p = load_project(arg)
+    f = p["fields"]
+    local = p["trackers"]
+    if local:
+        check_local_roles(p["project"], [role])
+    hub = read_settings().get("hub")
+    second = {} if local else second_operator() or {}
+    is_second = role == second.get("role")
+    account = role_map("browser_accounts", r"\s*,\s*").get(role)
+    kind = "local-" if local else ""
+    out = template(kind + ("operator" if is_second else role)) + "\n\n" + template(kind + "common")
+    cap = f.get("WORKERS_MAX") or "3"
+    if not cap.isdigit():
+        die("%s: WORKERS_MAX is not a number: %s" % (p["project"], cap))
+    if role == "orchestrator" and not local and f.get("WORKERS") != "claude":
+        out += "\n\n" + template("orca-workers")
+    blocks = {"hub": hub, "second": second, "is_second": is_second, "is_first": second and not is_second, "account": account,
+              "pr": f.get("PR_COMMAND"), "no_pr": not f.get("PR_COMMAND")}
+    out = re.sub(r"^\{\{(\w+)\}\}\n(.*?)^\{\{/\1\}\}\n", lambda m: m.group(2) if blocks[m.group(1)] else "", out + "\n", flags=re.M | re.S)
+    init = f.get("INITIATIVE") or "none; its specs and tickets go under the catch-all initiative, maintenance"
+    for k, v in {"REPOS": " ".join(p["repos"]), "SHARED": " ".join(p["shared"]) or "none", "INITIATIVE": init,
+                 "OTHERS": ", ".join(other_crews(p)) or "none", "HUB": hub or "", "PROJECT": p["project"], "NAME": p["name"],
+                 "CREW": "caos crew", "WORKERS_MAX": cap, "ROLE": role, "SECOND": second.get("role", ""),
+                 "LABEL": second.get("label", ""), "ACCOUNT": account or "",
+                 "CLONES": "\n".join("- %s: %s" % (os.path.basename(d), c) for d, c in local or ()), "PR_COMMAND": f.get("PR_COMMAND", ""),
+                 "BASE": f.get("BASE") or "the remote's default branch", "BRANCH": f.get("BRANCH") or "t/{num}-{slug}",
+                 "WRANGLER": "wrangler-" + wrangler_home(p["name"], f)[0]}.items():
+        out = out.replace("@@%s@@" % k, v)
+    out = re.sub(r"\n{3,}", "\n\n", out).rstrip("\n")
+    extra = "\n".join(x for x in (p["sections"].get("all"), p["sections"].get(role)) if x)
+    if extra:
+        out += "\n\nPROJECT RULES (they override the rules above where they differ)\n" + extra
+    if pilot:
+        out += "\n\n" + (LOCAL_PILOT if local else PILOT)
+    print_part(out, part)
+
+
+def fingerprint(repos):
+    args = ["search", "issues", "--state", "open", "--limit", "1000", "--json", "repository,number,labels,updatedAt"]
+    for r in repos:
+        args += ["--repo", r]
+    rows = []
+    for i in json.loads(gh(*args)):
+        names = sorted(l["name"] for l in i["labels"])
+        rows.append("%s\t%s\t%s\t%s" % (i["repository"]["nameWithOwner"], i["number"], ",".join(names),
+                                           i["updatedAt"] if "needs-info" in names else ""))
+    return hashlib.sha1("\n".join(sorted(rows)).encode()).hexdigest()[:12]
+
+
+def local_fingerprint(dirs):
+    rows = []
+    for d in dirs:
+        if not os.path.isdir(d):
+            die("%s is gone" % d)
+        for t in local_tickets(d):
+            if t["status"] not in CLOSED:
+                rows.append("\t".join([local_ref(t), t["status"], t["jira_status"], t["assignee"], ",".join(map(str, refs(t))),
+                                       last_entry(t) if t["status"] in ("needs-info", "ready-for-human") else ""]))
+    return hashlib.sha1("\n".join(sorted(rows)).encode()).hexdigest()[:12]
+
+
+def role_map(key, sep=r"[,\s]+"):
+    out, roles = {}, start_roles()
+    for x in re.split(sep, read_settings().get(key, "")):
+        if not x:
+            continue
+        r, _, v = x.partition(":")
+        if r not in roles or not v:
+            die("%s: expected role:value with a role of %s, got %r" % (key, ", ".join(roles), x))
+        out[r] = v
+    return out
+
+
+class Orca:
+    """The one launcher seam: repos and terminals live in Orca."""
+
+    def __init__(self):
+        if not shutil.which("orca"):
+            die("the crew needs Orca: install it and put `orca` on PATH")
+
+    def run(self, *a):
+        p = subprocess.run(["orca", *a, "--json"], capture_output=True, text=True)
+        if p.returncode:
+            die("orca %s failed: %s" % (" ".join(a[:2]), (p.stderr or p.stdout).strip()))
+        return json.loads(p.stdout or "{}")
+
+    def repos(self):
+        return [os.path.realpath(r["path"]) for r in self.run("repo", "list")["result"]["repos"]]
+
+    def terminals(self):
+        known = {h: n for n, h in self.recorded().items()}
+        return [dict(t, title=known.get(t["handle"]) or t.get("paneTitle") or t.get("title") or "") for t in self.run("terminal", "list")["result"]["terminals"]]
+
+    @staticmethod
+    def recorded():
+        try:
+            return json.load(open(os.path.join(state_dir(), "terminals.json")))
+        except (OSError, ValueError):
+            return {}
+
+    @staticmethod
+    def create_args(path, title, command):
+        return ["terminal", "create", "--worktree", "path:" + path, "--title", title, "--command", command]
+
+    def create(self, path, title, command):
+        handle = self.run(*self.create_args(path, title, command)).get("result", {}).get("terminal", {}).get("handle")
+        if handle:
+            live = {t["handle"] for t in self.run("terminal", "list")["result"]["terminals"]}
+            kept = {n: h for n, h in self.recorded().items() if h in live}
+            self.record(dict(kept, **{title: handle}))
+
+    @staticmethod
+    def record(entries):
+        os.makedirs(state_dir(), exist_ok=True)
+        f = os.path.join(state_dir(), "terminals.json")
+        with open("%s.%d" % (f, os.getpid()), "w") as tmp:
+            json.dump(entries, tmp)
+        os.replace(tmp.name, f)
+
+    def agent(self, handle):
+        """`none`, `alive` (also for what cannot be read) or `no tab`. Orca's own `agentIdentity` stays set after Claude exits."""
+        show = subprocess.run(["orca", "terminal", "show", "--terminal", handle, "--json"], capture_output=True, text=True)
+        if show.returncode and "terminal_handle_stale" in show.stdout + show.stderr:
+            return "no tab"
+        ps = subprocess.run(["ps", "axeww", "-o", "tty=,command="], capture_output=True, text=True, errors="replace")
+        try:
+            tab = "ORCA_TAB_ID=" + json.loads("" if show.returncode or ps.returncode else show.stdout)["result"]["terminal"]["tabId"]
+        except (ValueError, KeyError, TypeError):
+            return "alive"
+        rows = (l.split() for l in ps.stdout.splitlines() if tab in l)
+        return "alive" if any(r[0][0] != "?" and os.path.basename(r[1]) == "claude" and tab in r for r in rows) else "none"
+
+    def end(self, handle):
+        """Orca resumes a session whose tab closed around a live Claude, so Claude exits first."""
+        limit = float(os.environ.get("CREW_CLOSE_SECONDS") or 30)
+        until = time.monotonic() + limit
+        while (found := self.agent(handle)) == "alive":
+            if time.monotonic() > until:
+                die("Claude in %s did not exit in %g seconds; its tab is left open" % (handle, limit))
+            # both presses in one write: Claude exits only on two in quick succession
+            subprocess.run(["orca", "terminal", "send", "--terminal", handle, "--text", "\x03\x03", "--json"], capture_output=True)
+            time.sleep(0.5)
+        if found != "no tab":
+            self.run("terminal", "close", "--terminal", handle, "--tab")
+        elif handle == os.environ.get("ORCA_TERMINAL_HANDLE"):
+            die("Orca knows no terminal %s, so its tab was not closed" % handle)
+        self.record({n: h for n, h in self.recorded().items() if h != handle})
+
+    def close(self, handle):
+        if handle != os.environ.get("ORCA_TERMINAL_HANDLE"):
+            self.end(handle)
+            return "closed"
+        sys.stdout.flush()
+        if not os.fork():  # ending the caller's own agent ends this process too
+            try:
+                os.setsid()
+                null = os.open(os.devnull, os.O_RDWR)
+                for fd in (0, 1, 2):
+                    os.dup2(null, fd)
+                self.end(handle)
+            except BaseException as e:
+                close_failed(str(e))
+            finally:
+                os._exit(0)
+        return "closing; a failure goes to %s" % close_log()
+
+
+def close_log():
+    return os.path.join(state_dir(), "close.log")
+
+
+def close_failed(why):
+    os.makedirs(state_dir(), exist_ok=True)
+    with open(close_log(), "a") as f:
+        f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), why))
+
+
+def remotes(d):
+    p = subprocess.run(["git", "-C", d, "config", "--get-regexp", r"^remote\..*\.url$"], capture_output=True, text=True)
+    found = (re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", l) for l in p.stdout.lower().splitlines())
+    return {"%s/%s" % m.groups() for m in found if m}
+
+
+def here_root():
+    p = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True)
+    return None if p.returncode else os.path.dirname(os.path.realpath(p.stdout.strip()))
+
+
+def not_set_up(d):
+    try:
+        text = open(os.path.join(d, "CLAUDE.md")).read()
+    except OSError:
+        return "no CLAUDE.md"
+    if not re.search(r"^## Agent skills\s*$", text, re.M):
+        return "CLAUDE.md has no `## Agent skills` block"
+    miss = [f for f in AGENT_DOCS if not os.path.isfile(os.path.join(d, "docs", "agents", f + ".md"))]
+    if miss:
+        return "docs/agents lacks " + ", ".join(m + ".md" for m in miss)
+    head = open(os.path.join(d, "docs", "agents", "issue-tracker.md")).readline().strip()
+    if head != "# Issue tracker: GitHub":
+        return "docs/agents/issue-tracker.md does not describe GitHub Issues (its first line is %r); GitLab and local markdown trackers are drafting-only" % head
+
+
+def never_here(d, repo):
+    for x in re.split(r"[,\s]+", read_settings().get("never_here", "")):
+        if x and ("/" in x or x[0] == "~"):
+            x = os.path.realpath(os.path.expanduser(x))
+            if d == x or d.startswith(x + os.sep):
+                return x
+        elif x and x.lower() == repo.split("/")[0].lower():
+            return x
+
+
+def repo_slugs(names):
+    return {n.split("/")[-1].replace(".", "-") for n in names}
+
+
+def crew_fields(name):
+    return next((fields for n, fields, _ in profiles() if n.replace(".", "-") == name), None)
+
+
+def crew_repos(name):
+    fields = crew_fields(name)
+    return {name} if fields is None else repo_slugs(fields.get("REPOS", "").split())
+
+
+def shared_with(p, clones, crew):
+    """What a running crew has in common with the project: clones where either is local, else repo names."""
+    theirs = clone_paths(crew_fields(crew) or {})
+    if theirs:
+        return set(clones) & set(theirs)
+    if p["trackers"]:
+        return repo_slugs(r for c in clones for r in remotes(c)) & {r.lower() for r in crew_repos(crew)}
+    return repo_slugs(p["repos"]) & crew_repos(crew)
+
+
+def github_clones(p, known):
+    here = None if p["fields"] else here_root()
+    bad, clones = [], {}
+    for r in p["repos"] + p["shared"]:
+        d = next((c for c in ([here] if here else []) + known if r.lower() in remotes(c)), None)
+        if not d:
+            bad.append("%s has no clone known to Orca: clone it (gh repo clone %s), then run `orca repo add --path <dir>`" % (r, r))
+            continue
+        clones[r] = d
+        if d not in known:
+            bad.append("Orca does not know %s: orca repo add --path %s" % (d, d))
+        why = not_set_up(d)
+        if why:
+            bad.append("%s is not set up for caos: %s (%s)" % (r, why, d))
+        barred = never_here(d, r)
+        if barred:
+            bad.append("%s is on the never-here list: %s" % (r, barred))
+    return clones, bad
+
+
+def local_clones(p, known):
+    bad = []
+    for d, c in p["trackers"]:
+        if c not in known:
+            bad.append("Orca does not know %s: orca repo add --path %s" % (c, c))
+        if git_out("-C", d, "rev-parse", "--git-dir").returncode:
+            bad.append("the tracker folder %s is not inside a git repo" % d)
+        barred = next(filter(None, (never_here(c, r) for r in remotes(c) or [""])), None)
+        if barred:
+            bad.append("%s is on the never-here list: %s" % (c, barred))
+    if config_fault(p["fields"]):
+        bad.append(config_fault(p["fields"]))
+    return {c: c for c in p["repos"]}, bad
+
+
+def crew_preflight(p, orca):
+    known = orca.repos()
+    clones, bad = (local_clones if p["trackers"] else github_clones)(p, known)
+    dirs = p["fields"].get("DIR")
+    wd = os.path.realpath(os.path.expanduser(dirs)) if dirs else clones.get(p["repos"][0])
+    if wd and wd not in known:
+        bad.append("Orca does not know %s: orca repo add --path %s" % (wd, wd))
+    for t in orca.terminals():
+        c = crew_of(t["title"])
+        shared = c and c != p["name"] and shared_with(p, clones.values(), c)
+        if shared:
+            bad.append("crew %s is running and shares %s: caos crew down %s first" % (c, ", ".join(sorted(shared)), c))
+    if bad:
+        die("\n".join(dict.fromkeys(bad)))
+    p["clones"] = clones
+    return wd
+
+
+def waits_on_answer(said):
+    return bool(said) and "generated by AI" in said[-1] and "Moved to grilling" not in said[-1]
+
+
+def roles_with_work(issues):
+    out, second = set(), second_operator()
+    for i in issues:
+        L = {l["name"] for l in i["labels"]["nodes"]}
+        said = [c["body"] for c in i["comments"]["nodes"]]
+        subs = i["subIssues"]["totalCount"]
+        if ("ready-for-agent" in L and not L & {"ready-for-human", "needs-info", "needs-triage"} and not subs
+                and not any(b["state"] == "OPEN" for b in i["blockedBy"]["nodes"])):
+            out.add("orchestrator")
+            if second and has_label(i, second["label"]):
+                out.add(second["role"])
+        if (not L & {"ready-for-agent", "ready-for-human", "needs-info", "wontfix"}
+                or ("needs-info" in L and said and not re.search("generated by AI|Moved to grilling", said[-1]))):
+            out.add("unlocker")
+        if "ready-for-human" in L or ("needs-info" in L and waits_on_answer(said)):
+            out.add(WRANGLER)
+        if ("needs-info" in L and any("Moved to grilling" in s for s in said)) or (i["title"].startswith("Spec:") and not subs):
+            out.add("planner")
+    return [r for r in start_roles() if r in out]
+
+
+def crew_agents():
+    out, s = json.load(open(os.path.join(CREW_DIR, "agents.json"))), read_settings()
+    out["crew-doer"]["model"] = s.get("doer_model") or SETTINGS["doer_model"]
+    if s.get("effort"):
+        out["crew-doer"]["effort"] = s["effort"]
+    print(json.dumps(out))
+
+
+def launch_command(p, role, pilot, model, mode, session=None, ref=None, own=None):
+    me, proj = shlex.quote(os.path.realpath(__file__)), " " + shlex.quote(p["project"]) if p else ""
+    paths = "".join(" %s=%s" % (k, shlex.quote(os.path.abspath(os.environ[k])))
+                    for k in ("CAOS_CONFIG", "CAOS_PROJECTS", "CREW_WRANGLER_DIR", "CREW_ORCA_DB") if os.environ.get(k))
+    # a prefix assignment does not reach the command substitutions on its own line, so they carry the paths too
+    caos = (paths[1:] + " " if paths else "") + me
+    prompt = lambda part: '"$(%s crew prompt %s%s%s --part=%s)"' % (caos, session if role == WRANGLER else role, proj, " --pilot" if pilot else "", part)
+    opening = prompt("open")
+    if ref:
+        opening = opening[:-1] + " " + ref + '"'
+    second, settings = second_operator(), read_settings()
+    own = p["fields"].get("CONFIG_DIR") if p and p["trackers"] else own
+    if role == WRANGLER and session != WRANGLER:
+        paths += " CREW_WRANGLER=" + session
+    cfgdir = second["dir"] if second and role == second["role"] else os.path.expanduser(own or settings.get("claude_config_dir") or "")
+    effort = settings.get("effort")
+    return ("%sCREW_ROLE=%s%s%s%s%s claude -n %s --model %s%s%s --autocompact 250000 --settings %s "
+            '--agents "$(%s crew agents)" --append-system-prompt %s %s') % (
+        "CLAUDE_CONFIG_DIR=%s " % shlex.quote(cfgdir) if cfgdir else "", role, " CREW_PROJECT=" + proj[1:] if p else "", paths, " CREW_PILOT=1" if pilot else "", " CREW_REF=" + ref if ref else "",
+        session or "%s-%s" % (p["name"], role), model,
+        " --effort " + shlex.quote(effort) if effort else "", " --permission-mode " + mode if mode else "", shlex.quote(os.path.join(CREW_DIR, "settings.json")),
+        caos, prompt("body"), opening)
+
+
+def crew_args(rest, flags=()):
+    pos, seen = split_flags(rest, flags)
+    known = up_roles()
+    arg = pos.pop(0) if pos and pos[0] not in known else None
+    for r in pos:
+        if r not in known:
+            die("unknown role: %s\n%s" % (r, USAGE))
+    return arg, pos, seen
+
+
+def wrangler_dir(title):
+    base = os.environ.get("CREW_WRANGLER_DIR") or os.path.expanduser("~/.caos/wrangler")
+    return os.path.realpath(base.rstrip("/") + title[len(WRANGLER):])
+
+
+def wrangler_label(title):
+    return title.replace(WRANGLER, "WRANGLER", 1)
+
+
+def own_wrangler():
+    """The wrangler whose session this is; its launch line sets CREW_WRANGLER on a local one."""
+    return os.environ.get("CREW_WRANGLER") or WRANGLER
+
+
+def wrangler_handle(orca, title):
+    return next((t["handle"] for t in orca.terminals() if t["title"] == title), None)
+
+
+def wrangler_up(orca, dry, title=WRANGLER, config_dir=None):
+    running = wrangler_handle(orca, title)
+    if running:
+        return print("%s already running (%s)" % (title, running))
+    d = wrangler_dir(title)
+    cmd = launch_command(None, WRANGLER, False, role_map("role_models").get(WRANGLER, "opus"), role_map("role_modes").get(WRANGLER), title, own=config_dir)
+    if dry:
+        return print(shlex.join(["orca"] + orca.create_args(d, title, cmd)))
+    os.makedirs(d, exist_ok=True)
+    if d not in orca.repos():
+        orca.run("repo", "add", "--path", d, "--kind", "folder")
+    orca.run("worktree", "set", "--worktree", "path:" + d, "--display-name", wrangler_label(title))
+    orca.create(d, title, cmd)
+    print("%s launched" % title)
+
+
+def wrangler_config(title):
+    """CONFIG_DIR of the profiles a local wrangler covers, after checking them."""
+    return next(filter(None, (p["fields"].get("CONFIG_DIR") for p in wrangler_projects(title))), None)
+
+
+def wrangler_for(p, orca, dry):
+    title = "%s-%s" % (WRANGLER, wrangler_home(p["project"], p["fields"])[0]) if p["trackers"] else WRANGLER
+    try:
+        cfg = wrangler_config(title) if p["trackers"] else None
+        covered = None if p["trackers"] else {r.lower() for r in wrangler_scope()}
+    except SystemExit as e:
+        return print("%s not started, tickets wait on the owner: %s" % (title, e))
+    for r in p["repos"]:
+        if covered is not None and r.lower() not in covered:
+            print("the wrangler does not see %s's tickets: no profile lists %s" % (p["project"], r))
+    wrangler_up(orca, dry, title, cfg)
+
+
+def valid_item(x):
+    return (isinstance(x, dict) and all(isinstance(x.get(k), str) for k in ("ref", "step", "how_long", "reply"))
+            and re.fullmatch(r"[\w.-]+/[\w.-]+#\d+" if own_wrangler() == WRANGLER else r"[\w.-]+/\d+", x["ref"]))
+
+
+def listed_time(x):
+    return calendar.timegm(time.strptime(x["listed_at"], "%Y-%m-%dT%H:%M:%SZ"))
+
+
+def waiting_list():
+    try:
+        items = json.load(open(os.path.join(wrangler_dir(own_wrangler()), "waiting.json"), encoding="utf-8"))
+        for x in items:
+            x["ref"], listed_time(x)
+        return list(items)
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def status_id(label):
+    home = "~/Library/Application Support" if sys.platform == "darwin" else "~/.config"
+    db = os.environ.get("CREW_ORCA_DB") or os.path.expanduser(home + "/orca/profiles/local-default/profile-state.db")
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(db), uri=True, timeout=3)
+        try:
+            rows = con.execute("select payload from profile_state_documents where instr(payload, '\"workspaceStatuses\"')").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return label
+    for (payload,) in rows:
+        try:
+            return next(s["id"] for s in json.loads(payload)["workspaceStatuses"] if s.get("label") == label)
+        except (ValueError, KeyError, TypeError, AttributeError, StopIteration):
+            continue
+    return label
+
+
+def wrangler_sync():
+    try:
+        items = json.load(sys.stdin)
+    except ValueError:
+        items = None
+    if not isinstance(items, list) or not all(valid_item(x) for x in items) or len({x["ref"] for x in items}) < len(items):
+        die("crew wrangler-sync: stdin must be a JSON array of {ref, step, how_long, reply}, all strings, ref as %s and listed once" % ("owner/repo#n" if own_wrangler() == WRANGLER else "<folder>/<number>"))
+    listed = {x["ref"]: x["listed_at"] for x in waiting_list()}
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    d, name = wrangler_dir(own_wrangler()), wrangler_label(own_wrangler())
+    os.makedirs(d, exist_ok=True)
+    tmp = os.path.join(d, "waiting.json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump([dict(x, listed_at=listed.get(x["ref"], now)) for x in items], f, indent=1, ensure_ascii=False)
+    os.replace(tmp, os.path.join(d, "waiting.json"))
+    args = ["--display-name", "%s \u00b7 %d waiting" % (name, len(items)) if items else name]
+    if not items:
+        args.append("--read")
+    elif any(x["ref"] not in listed for x in items):
+        args.append("--unread")
+    label = read_settings().get("wrangler_status")
+    if label:
+        args += ["--workspace-status", status_id(label) if items else "todo"]
+    Orca().run("worktree", "set", "--worktree", "path:" + d, *args)
+
+
+def wrangler_overdue(ref):
+    for x in waiting_list():
+        if x["ref"] == ref and time.time() - listed_time(x) >= 3600:
+            return print(json.dumps(x, ensure_ascii=False))
+    sys.exit(1)
+
+
+def crew_up(rest):
+    if rest and is_wrangler(rest[0]):
+        pos, flags = split_flags(rest[1:], ("--dry-run",))
+        if pos:
+            die(USAGE)
+        if rest[0] != WRANGLER:
+            return wrangler_up(Orca(), bool(flags), rest[0], wrangler_config(rest[0]))
+        wrangler_scope()
+        return wrangler_up(Orca(), bool(flags))
+    arg, roles, flags = crew_args(rest, ("--dry-run", "--pilot"))
+    d = local_fallback() if "--dry-run" in flags else None
+    if d and (arg is None or names_clone(arg, d)) and not any(here_root() in clone_paths(f) for _, f, _ in profiles()):
+        name = os.path.basename(d.rstrip("/"))
+        check_local_roles(name, roles)
+        return None if local_counts([d], roles) else print(NO_WORK % name)
+    p = load_project(arg)
+    local = p["trackers"]
+    if local:
+        check_local_roles(p["project"], roles)
+    orca = Orca()
+    if not local:
+        preflight()
+    wd = crew_preflight(p, orca)
+    if local:
+        counts = local_counts([d for d, _ in local], roles)
+        roles = roles or list(counts)
+        if not roles:
+            return print(NO_WORK % p["project"])
+    else:
+        issues = [i for r in p["repos"] for i in open_issues(r)]
+        if not issues and roles != ["planner"]:
+            die("%s has no open issues. To plan new work: caos crew up %s planner" % (p["project"], p["project"]))
+        roles = roles or roles_with_work(issues)
+        if not roles:
+            return print("%s: every open ticket waits on the owner; nothing for a crew to start" % p["project"])
+    owner_items = WRANGLER in roles
+    roles = [r for r in roles if r != WRANGLER]
+    if "--pilot" in flags and "--dry-run" not in flags:
+        try:
+            os.remove(os.path.join(state_dir(), "pilot-released", p["name"]))
+        except OSError:
+            pass
+    modes, models = role_map("role_modes"), role_map("role_models")
+    role_map("browser_accounts", r"\s*,\s*")  # the prompt reads it inside the new session, where a refusal is lost
+    running = {t["title"]: t["handle"] for t in orca.terminals()}
+    for r in roles:
+        title = "%s-%s" % (p["name"], r)
+        if title in running:
+            print("%s already running (%s)" % (r, running[title]))
+            continue
+        cmd = launch_command(p, r, "--pilot" in flags, models.get(r, "opus"), modes.get(r))
+        if "--dry-run" in flags:
+            print(shlex.join(["orca"] + orca.create_args(wd, title, cmd)))
+        else:
+            orca.create(wd, title, cmd)
+            print("%s launched" % r)
+    if owner_items:
+        wrangler_for(p, orca, "--dry-run" in flags)
+
+
+def worker_tabs(p, terms):
+    repos = [os.path.basename(d) for d, _ in p["trackers"]] if p["trackers"] else p["repos"] + p["shared"]
+    names = {r.split("/")[-1].replace(".", "-"): r for r in repos}
+    found = ((t, re.fullmatch(re.escape(p["name"]) + r"-worker-(.+)-(\d+)", t["title"])) for t in terms)
+    return [(("%s/%s" if p["trackers"] else "%s#%s") % (names.get(m.group(1), m.group(1)), m.group(2)), t) for t, m in found if m]
+
+
+def crew_exit():
+    handle = os.environ.get("ORCA_TERMINAL_HANDLE")
+    if not handle:
+        die("crew exit: no ORCA_TERMINAL_HANDLE, not an Orca terminal")
+    print("this tab is %s" % Orca().close(handle))
+
+
+def crew_down(rest):
+    if len(rest) == 1 and is_wrangler(rest[0]):
+        orca = Orca()
+        running = wrangler_handle(orca, rest[0])
+        if running:
+            print("%s %s" % (rest[0], orca.close(running)))
+        return
+    arg, roles, _ = crew_args(rest)
+    p = load_project(arg)
+    orca = Orca()
+    terms = orca.terminals()
+    tabs = [] if roles else [("%s worker" % ref, t["handle"]) for ref, t in worker_tabs(p, terms)]
+    for r in sorted(roles or project_roles(p), key=lambda r: r == "orchestrator"):
+        tabs += [(r, t["handle"]) for t in terms if t["title"] == "%s-%s" % (p["name"], r)]
+    tabs.sort(key=lambda t: t[1] == os.environ.get("ORCA_TERMINAL_HANDLE"))
+    left = []
+    for name, handle in tabs:
+        try:
+            print("%s %s" % (name, orca.close(handle)), flush=True)
+        except SystemExit as e:
+            print(e, file=sys.stderr)
+            left.append("%s (%s)" % (name, handle))
+            close_failed("crew down %s: left open: %s" % (p["name"], left[-1]))  # its own tab, closed last, takes this output with it
+    if left:
+        die("left open: %s" % ", ".join(left))
+
+
+def in_github_repo():
+    return not git_out("rev-parse", "--git-dir").returncode and github_repo()
+
+
+def crew_status(rest):
+    row = lambda name, h: print("%-13s %s" % (name, "running (%s)" % h if h else "down"))
+    orca = Orca()
+    if len(rest) == 1 and is_wrangler(rest[0]):
+        return row(rest[0], wrangler_handle(orca, rest[0]))
+    if not rest and not in_github_repo() and not profile_here():
+        live = [t for t in orca.terminals() if crew_of(t["title"]) or re.fullmatch(r".+-worker-.+-\d+", t["title"]) or is_wrangler(t["title"])]
+        for t in live:
+            row(t["title"], t["handle"])
+        return None if live else print("no crew running")
+    arg, _, _ = crew_args(rest)
+    p = load_project(arg)
+    terms = orca.terminals()
+    running = {t["title"]: t["handle"] for t in terms}
+    for r in project_roles(p):
+        row(r, running.get("%s-%s" % (p["name"], r)))
+    mine = "%s-%s" % (WRANGLER, wrangler_home(p["project"], p["fields"])[0]) if p["trackers"] else WRANGLER
+    if mine in running:
+        row(mine, running[mine])
+    for ref, t in worker_tabs(p, terms):
+        print("%-13s %s running (%s)" % ("worker", ref, t["handle"]))
+
+
+def crew_hook(which):
+    text = sys.stdin.read()
+    if not os.environ.get("CREW_ROLE"):
+        return
+    if which == "precompact":
+        return print("When you write the summary, keep: the current ticket ref, the last completed step, the next step, "
+                     "pending peer messages, what waits on the owner, and the CLAIMs you hold.")
+    try:
+        source = json.loads(text).get("source")
+    except ValueError:
+        source = None
+    if source == "compact":
+        print("Compaction just happened: resume from your latest Handoff comment and the summary's ticket state.")
+
+
+def state_dir():
+    return os.environ.get("CAOS_STATE") or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "caos")
+
+
+def parse_ref(p, ref):
+    m = re.fullmatch(r"(?:([\w.-]+)/)?([\w.-]+)#(\d+)", ref)
+    if not m:
+        die("bad ref: %s (want owner/repo#n or repo#n)" % ref)
+    full = "%s/%s" % (m.group(1), m.group(2)) if m.group(1) else p["full"](m.group(2))
+    if full.lower() not in [r.lower() for r in p["repos"] + p["shared"]]:
+        die("%s#%s: %s is not a repo of %s (%s)" % (full, m.group(3), full, p["project"], " ".join(p["repos"] + p["shared"])))
+    return full, int(m.group(3))
+
+
+def default_branch(d, repo):
+    p = git_out("-C", d, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    if p.returncode:
+        die("%s has no origin default branch (git remote set-head origin -a, in %s)" % (repo, d))
+    return p.stdout.strip()
+
+
+def git_out(*a):
+    return subprocess.run(["git", *a], capture_output=True, text=True)
+
+
+def worker_worktree(d, n):
+    path = None
+    for line in git_out("-C", d, "worktree", "list", "--porcelain").stdout.splitlines():
+        if line.startswith("worktree "):
+            path = line[9:]
+        elif line.startswith("branch "):
+            b = line[7:]
+            if b == "refs/heads/t/%d" % n or b.startswith("refs/heads/t/%d-" % n):
+                return path, b[11:]
+    return None, None
+
+
+def split_flags(rest, flags):
+    pos, seen = [], set()
+    for x in rest:
+        if x in flags:
+            seen.add(x)
+        elif x.startswith("-"):
+            die(USAGE)
+        else:
+            pos.append(x)
+    return pos, seen
+
+
+def slugify(title):
+    return re.sub(r"-+$", "", re.sub(r"[^a-z0-9]+", "-", title.lower()).lstrip("-")[:40])
+
+
+def workers_max(p):
+    cap = p["fields"].get("WORKERS_MAX") or "3"
+    if not cap.isdigit():
+        die("%s: WORKERS_MAX is not a number: %s" % (p["project"], cap))
+    return int(cap)
+
+
+def check_slot(p, orca, ref, title):
+    cap, live = workers_max(p), [t["title"] for _, t in worker_tabs(p, orca.terminals())]
+    if title in live:
+        die("%s already has a live worker (%s)" % (ref, title))
+    if len(live) >= cap:
+        die("%s has %d live workers, the cap is %d (WORKERS_MAX in its profile)" % (p["project"], len(live), cap))
+
+
+def worker_command(p, title, ref):
+    return launch_command(p, "worker", False, read_settings().get("worker_model") or SETTINGS["worker_model"], "auto", title, ref)
+
+
+def open_worker(orca, wp, title, cmd, ref):
+    try:
+        orca.create(wp, title, cmd)
+    except SystemExit as e:
+        sys.exit("%s (worktree %s kept)" % (e.code, wp))
+    print("%s worker launched (%s)" % (ref, wp))
+
+
+def create_worktree(orca, args, ref):
+    out = orca.run(*args)["result"]
+    wp = (out.get("worktree") or out).get("path")
+    if not wp:
+        die("orca worktree create returned no path for %s" % ref)
+    return wp
+
+
+def local_worker_ticket(p, ref):
+    """The tracker folder, the clone and the ticket that ref names in a local project."""
+    if not re.fullmatch(r"[\w.-]+/\d+", ref):
+        die("bad ref: %s (want <folder>/<number>)" % ref)
+    hit = [(d, c, t) for d, c in p["trackers"] for t in matching(local_tickets(d), ref)]
+    if len(hit) != 1:
+        die("%s: %s in %s" % (ref, "several tickets" if hit else "no such ticket", " ".join(d for d, _ in p["trackers"])))
+    return hit[0]
+
+
+def local_branch(p, t):
+    """The ticket's branch name by BRANCH; an empty value takes the separators around it along."""
+    template = p["fields"].get("BRANCH") or "t/{num}-{slug}"
+    values = {"num": t["num"], "key": t["key"], "slug": slugify(t["title"])}
+    if not any(v and "{%s}" % k in template for k, v in values.items()):
+        die("%s has no value for any field of BRANCH %s" % (local_ref(t), template))
+    out = template
+    for k, v in values.items():
+        def fill(m):
+            if v:
+                return m.group(1) + v + m.group(2)
+            seps = m.group(1) + m.group(2)
+            return "" if m.start() == 0 or m.end() == len(m.string) else "/" if "/" in seps else seps[:1]
+        out = re.sub(r"([-_./]*)\{%s\}([-_./]*)" % k, fill, out)
+    if git_out("check-ref-format", "--branch", out).returncode:
+        die("BRANCH %s gives %s, not a valid branch name" % (template, out))
+    return out
+
+
+def recorded_worktree(c, ref):
+    """The worktree and branch that the clone's git config records for a local ticket."""
+    rows = git_out("-C", c, "config", "--get-regexp", r"^branch\..*\.workitem$").stdout.splitlines()
+    mine = {k[len("branch."):-len(".workitem")] for k, _, v in (r.partition(" ") for r in rows) if v == ref}
+    path = None
+    for line in git_out("-C", c, "worktree", "list", "--porcelain").stdout.splitlines():
+        if line.startswith("worktree "):
+            path = line[9:]
+        elif line.startswith("branch refs/heads/") and line[18:] in mine and os.path.isdir(path):
+            return path, line[18:]
+    return None, None
+
+
+def claimed_worktree(orca, create, d, c, ref, branch):
+    """Create the worktree, record the ref and claim the ticket; a failure removes what was made."""
+    wp = create_worktree(orca, create, ref)
+    branch = git_out("-C", wp, "symbolic-ref", "--short", "HEAD").stdout.strip() or branch  # Orca suffixes a taken name
+    try:
+        r = git_out("-C", c, "config", "branch.%s.workitem" % branch, ref)
+        if r.returncode:
+            die("could not record %s in the git config of %s: %s" % (ref, c, r.stderr.strip()))
+        claim(ref, d)
+    except BaseException as e:
+        try:
+            orca.run("worktree", "rm", "--worktree", "path:" + wp, "--force")
+        except SystemExit as left:
+            sys.exit("%s\n%s (worktree %s and branch %s left behind)" % (e, left, wp, branch))
+        git_out("-C", c, "branch", "-D", branch)
+        raise
+    return wp
+
+
+def local_worker(p, arg, flags):
+    d, c, t = local_worker_ticket(p, arg)
+    ref, dry = local_ref(t), "--dry-run" in flags
+    title = "%s-worker-%s-%s" % (p["name"], ref.split("/")[0].replace(".", "-"), t["num"])
+    workers_max(p)
+    orca = Orca()
+    crew_preflight(p, orca)
+    if "--close" in flags:
+        return local_worker_close(c, orca, t, ref, title)
+    check_slot(p, orca, ref, title)
+    cmd = worker_command(p, title, ref)
+    wp, _ = recorded_worktree(c, ref)
+    claimed = t["status"] == "in-progress"
+    if claimed and not wp:
+        die("%s is in-progress and no worktree is recorded for it in %s" % (ref, c))
+    if not claimed:
+        check_claimable(local_tickets(d), t)
+    if wp:
+        if dry:
+            return print(shlex.join(["orca"] + orca.create_args(wp, title, cmd)))
+        if not claimed:
+            claim(ref, d)
+        return open_worker(orca, wp, title, cmd, ref)
+    branch = local_branch(p, t)
+    if not git_out("-C", c, "show-ref", "--verify", "refs/heads/" + branch).returncode:
+        die("%s: branch %s already exists in %s; rename or delete it first" % (ref, branch, c))
+    if not dry:
+        r = git_out("-C", c, "fetch", "-q", "origin")
+        if r.returncode:
+            die("git fetch failed in %s: %s" % (c, r.stderr.strip()))
+    base = "origin/" + p["fields"]["BASE"] if p["fields"].get("BASE") else default_branch(c, c)
+    if not dry and git_out("-C", c, "show-ref", "--verify", "refs/remotes/" + base).returncode:
+        die("%s has no branch %s (BASE in the profile)" % (c, base))
+    create = ["worktree", "create", "--repo", "path:" + c, "--name", branch, "--branch", branch, "--base-branch", base, "--setup", "run", "--no-parent"]
+    if dry:
+        print(shlex.join(["orca"] + create))
+        return print(shlex.join(["orca"] + orca.create_args("<worktree>", title, cmd)))
+    open_worker(orca, claimed_worktree(orca, create, d, c, ref, branch), title, cmd, ref)
+
+
+def close_tab(orca, ref, title):
+    for t in orca.terminals():
+        if t["title"] == title:
+            print("%s tab %s" % (ref, orca.close(t["handle"])))
+
+
+def local_worker_close(c, orca, t, ref, title):
+    close_tab(orca, ref, title)
+    wp, branch = recorded_worktree(c, ref)
+    if not wp:
+        kept = [b for b in git_out("-C", c, "for-each-ref", "--format=%(refname:short)", "refs/heads").stdout.split()
+                if git_out("-C", c, "config", "branch.%s.workitem" % b).stdout.strip() == ref]
+        return print("%s: no worktree recorded%s" % (ref, "; kept branch " + ", ".join(kept) if kept else ""))
+    why = []
+    s = git_out("-C", wp, "status", "--porcelain")
+    if s.returncode or s.stdout.strip():
+        why.append("git status failed" if s.returncode else "uncommitted changes")
+    if t["status"] not in unblocking():
+        why.append("its status is %s, not one of %s" % (t["status"] or "empty", ", ".join(unblocking())))
+    if why:
+        return print("%s: kept %s and branch %s: %s" % (ref, wp, branch, "; ".join(why)))
+    orca.run("worktree", "rm", "--worktree", "path:" + wp)
+    print("%s: removed %s, kept branch %s" % (ref, wp, branch))
+
+
+def crew_worker(rest):
+    pos, flags = split_flags(rest, ("--dry-run", "--close"))
+    if len(pos) != 2 or len(flags) > 1:
+        die(USAGE)
+    p = load_project(pos[0])
+    if p["trackers"]:
+        return local_worker(p, pos[1], flags)
+    full, n = parse_ref(p, pos[1])
+    ref = "%s#%d" % (full, n)
+    workers_max(p)
+    orca = Orca()
+    title = "%s-worker-%s-%d" % (p["name"], full.split("/")[1].replace(".", "-"), n)
+    crew_preflight(p, orca)
+    d = p["clones"][full]
+    if "--close" in flags:
+        return worker_close(d, orca, full, n, ref, title)
+    check_slot(p, orca, ref, title)
+    base = default_branch(d, full)
+    issue = get_issue(full, n)
+    slug = slugify(issue["title"])
+    branch = "t/%d%s" % (n, "-" + slug if slug else "")
+    create = ["worktree", "create", "--repo", "path:" + d, "--name", branch, "--branch", branch, "--base-branch", base,
+              "--reference", "https://github.com/%s/issues/%d" % (full, n), "--setup", "run", "--no-parent"]
+    cmd = worker_command(p, title, ref)
+    if "--dry-run" in flags:
+        print(shlex.join(["orca"] + create))
+        return print(shlex.join(["orca"] + Orca.create_args("<worktree>", title, cmd)))
+    open_worker(orca, create_worktree(orca, create, ref), title, cmd, ref)
+
+
+def worker_close(d, orca, full, n, ref, title):
+    close_tab(orca, ref, title)
+    wp, branch = worker_worktree(d, n)
+    if not wp:
+        return print("%s: no worktree on a t/%d-* branch" % (ref, n))
+    base = default_branch(d, full)
+    git_out("-C", d, "fetch", "-q", "origin")
+    if git_out("-C", wp, "status", "--porcelain").stdout.strip():
+        return print("%s: kept %s and %s: uncommitted changes" % (ref, wp, branch))
+    if git_out("-C", wp, "merge-base", "--is-ancestor", "HEAD", base).returncode:
+        return print("%s: kept %s and %s: HEAD is not in %s" % (ref, wp, branch, base))
+    orca.run("worktree", "rm", "--worktree", "path:" + wp)
+    git_out("-C", d, "branch", "-D", branch)
+    print("%s: removed %s and %s" % (ref, wp, branch))
+
+
+def crew_pilot(rest):
+    arg, _, flags = crew_args(rest, ("--release",))
+    if "--release" not in flags:
+        die(USAGE)
+    p = load_project(arg)
+    d = os.path.join(state_dir(), "pilot-released")
+    os.makedirs(d, exist_ok=True)
+    open(os.path.join(d, p["name"]), "w").close()
+
+
+def lock_name(full, n):
+    return "%s-%s" % (full.replace("/", "--"), n)
+
+
+def filler_release(ref, locks):
+    m = re.fullmatch(r"(?:([\w.-]+)/)?([\w.-]+)#(\d+)", ref)
+    if not m:
+        die(USAGE)
+    for f in os.listdir(locks) if os.path.isdir(locks) else []:
+        hit = f == lock_name("%s/%s" % (m.group(1), m.group(2)), m.group(3)) if m.group(1) else f.endswith("--%s-%s" % (m.group(2), m.group(3)))
+        if hit:
+            os.remove(os.path.join(locks, f))
+
+
+def filler_candidates(hub):
+    ref = find_initiative(hub, CATCH_ALL)
+    if not ref:
+        return []
+    root = get_issue(*ref.split("#"))
+    out = []
+    for i in project_items(initiative_project(hub, root)["id"]):
+        c = i.get("content")
+        if (not c or c["id"] == root["id"] or c["state"] != "OPEN" or c["subIssues"]["totalCount"]
+                or (i["status"] or {}).get("name") == "Done" or not i.get("estimate") or i["estimate"]["number"] > 3):
+            continue
+        out.append((c["repository"]["nameWithOwner"], c["number"]))
+    return out
+
+
+def crew_filler(rest):
+    pos, flags = split_flags(rest, ("--pilot", "--release"))
+    locks = os.path.join(state_dir(), "filler")
+    if "--release" in flags:
+        if len(pos) != 1:
+            die(USAGE)
+        return filler_release(pos[0], locks)
+    if len(pos) > 1:
+        die(USAGE)
+    hub = read_settings().get("hub")
+    if not hub:
+        sys.exit(1)
+    crew = os.environ.get("CREW_PROJECT", "").split("/")[-1].replace(".", "-")
+    released = crew and os.path.exists(os.path.join(state_dir(), "pilot-released", crew))
+    if ("--pilot" in flags or os.environ.get("CREW_PILOT")) and not released:
+        sys.exit(1)
+    pace = read_settings().get("pace_command")
+    if pace and subprocess.run(pace, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        sys.exit(1)
+    preflight()
+    orca = Orca()
+    live = {crew_of(t["title"]) for t in orca.terminals()} - {None}
+    busy = set()
+    for c in live:
+        busy |= crew_repos(c)
+    if pos:
+        q = load_project(pos[0])
+        busy |= repo_slugs(q["repos"] + q["shared"])
+    cands, second = filler_candidates(hub), second_operator()
+    pool = {full: {i["number"]: i for i in open_issues(full)} for full in dict.fromkeys(r for r, _ in cands)}
+    rows = []
+    for full, n in cands:
+        i = pool[full].get(n)
+        if (i and "ready-for-agent" in [l["name"] for l in i["labels"]["nodes"]]
+                and not (second and has_label(i, second["label"]))
+                and not any(b["state"] == "OPEN" for b in i["blockedBy"]["nodes"])):
+            rows.append((-blocks(i), i["createdAt"], full, n))
+    good = {}
+    os.makedirs(locks, exist_ok=True)
+    for _, _, full, n in sorted(rows):
+        if full not in good:
+            good[full] = False
+            if not repo_slugs([full]) & busy:
+                try:
+                    crew_preflight(load_project(full), orca)
+                    good[full] = True
+                except SystemExit:
+                    pass
+        if not good[full]:
+            continue
+        f = os.path.join(locks, lock_name(full, n))
+        try:
+            if time.time() - os.path.getmtime(f) > 86400 and open(f).read().strip() not in live - {""}:
+                os.remove(f)
+        except OSError:
+            pass
+        try:
+            fd = os.open(f, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "w") as h:
+            h.write(crew + "\n")
+        return print("%s#%d" % (full, n))
+    sys.exit(1)
+
+
+def crew_cmd(args):
+    verb, rest = (args or [""])[0], args[1:]
+    if verb == "prompt":
+        part = pilot = None
+        pos = []
+        for x in rest:
+            if x in ("--part=open", "--part=body"):
+                part = x[7:]
+            elif x == "--pilot":
+                pilot = True
+            elif x.startswith("-"):
+                die(USAGE)
+            else:
+                pos.append(x)
+        if len(pos) == 1 and is_wrangler(pos[0]) and not pilot:
+            return wrangler_prompt(part, pos[0])
+        if not pos or pos[0] not in CREW_ROLES + up_roles() or len(pos) > 2:
+            die(USAGE)
+        return crew_prompt(pos[0], pos[1] if len(pos) > 1 else None, part, pilot)
+    if verb == "up":
+        return crew_up(rest)
+    if verb == "down":
+        return crew_down(rest)
+    if verb == "exit" and not rest:
+        return crew_exit()
+    if verb == "agents" and not rest:
+        return crew_agents()
+    if verb == "status":
+        return crew_status(rest)
+    if verb == "worker":
+        return crew_worker(rest)
+    if verb == "filler":
+        return crew_filler(rest)
+    if verb == "pilot":
+        return crew_pilot(rest)
+    if verb == "hook" and len(rest) == 1 and rest[0] in ("precompact", "resume"):
+        return crew_hook(rest[0])
+    if verb == "wrangler-sync" and not rest:
+        return wrangler_sync()
+    if verb == "wrangler-overdue" and len(rest) == 1:
+        return wrangler_overdue(rest[0])
+    if verb == "state" and len(rest) <= 1:
+        return print(fingerprinter(rest[0] if rest else None)())
+    if verb == "watch" and (len(rest) == 2 or len(rest) == 1 and re.fullmatch(r"[0-9a-f]{12}", rest[0])):
+        take, old = fingerprinter(rest[0] if len(rest) == 2 else None), rest[-1]
+        parent = os.getppid()
+        while os.getppid() == parent:
+            try:
+                now = take()
+            except (SystemExit, OSError, ValueError):
+                now = old
+            if now != old:
+                return print("changed: " + now)
+            time.sleep(float(os.environ.get("CAOS_CREW_POLL") or 120))
+        return
+    die(USAGE)
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ["estimate"]:
+        estimate_cmd(a[1:])
+    elif a[:1] == ["settings"] and len(a) == 1:
+        settings_cmd()
+    elif a[:1] == ["hub"]:
+        hub_cmd(a[1:])
+    elif a[:1] == ["crew"]:
+        crew_cmd(a[1:])
+    elif a[:1] == ["claim"] and len(a) == 2:
+        claim(a[1])
+    elif a[:2] == ["ticket", "set"] and len(a) == 4:
+        ticket_set(a[2], a[3])
+    elif a[:2] == ["ticket", "log"] and len(a) == 4:
+        ticket_log(a[2], a[3])
+    elif a[:2] == ["ticket", "show"] and len(a) == 3:
+        ticket_show(a[2])
+    elif a[:1] == ["pending"]:
+        d = None if a[1:] else local_fallback()
+        if d:
+            print(local_section(d)[2])
+        else:
+            preflight()
+            pending(a[1:])
+    else:
+        die(USAGE)
+
+
+main()

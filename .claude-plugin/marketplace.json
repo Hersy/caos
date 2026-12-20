@@ -1,0 +1,14 @@
+{
+  "name": "caos",
+  "owner": {
+    "name": "Hersy"
+  },
+  "description": "Claude Code skills for an engineering method: grilling, specs, tickets, triage, TDD and review as plain text, plus a small caos CLI that works with GitHub Issues.",
+  "plugins": [
+    {
+      "name": "caos",
+      "source": "./",
+      "description": "Claude Code skills for an engineering method: grilling, specs, tickets, triage, TDD and review as plain text, plus a small caos CLI that works with GitHub Issues."
+    }
+  ]
+}

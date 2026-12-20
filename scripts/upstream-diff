@@ -1,0 +1,64 @@
+#!/bin/sh
+# Compare upstream's skills (latest release tag, else default branch head) with the reviewed commit
+# (the origin commit when none). Reports skills this repo carries in full, the rest one line each.
+# Prints a Markdown summary; without --dry-run opens or edits one issue. Never commits or touches the pin.
+here="$(cd "$(dirname "$0")/.." && pwd)"
+pinfile="${UPSTREAM_JSON:-$here/upstream/upstream.json}"
+issue_repo="${ISSUE_REPO:-Hersy/caos-skills}"
+dry=0; [ "$1" = "--dry-run" ] && dry=1
+
+jget() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" "$pinfile" | head -1; }
+skills_dir="${SKILLS_DIR:-$here/skills}"; names="$(dirname "$pinfile")/names"
+repo=$(jget repo); pin=$(jget reviewed); [ -n "$pin" ] || pin=$(jget commit)
+[ -n "$repo" ] && [ -n "$pin" ] || { echo "upstream-diff: cannot read $pinfile" >&2; exit 2; }
+
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+git clone -q "$repo" "$t/up" || exit 2
+cd "$t/up" || exit 2
+new=HEAD; label="default branch head"
+latest=$(git tag --sort=-v:refname | head -1)
+if [ -n "$latest" ] && ! git merge-base --is-ancestor "$latest^{commit}" "$pin" 2>/dev/null; then new="$latest"; label="$latest"; fi
+newsha=$(git rev-parse "$new^{commit}")
+
+skills() { git ls-tree -r --name-only "$1" | sed -n 's|/SKILL\.md$||p'; }
+skills "$pin" > "$t/old"; skills "$newsha" > "$t/new"
+web=${repo%.git}
+short() { echo "${1%"${1#???????}"}"; }
+out="$t/body"; unc="$t/unc"; : > "$out"; : > "$unc"
+mapped() { awk -v n="$1" '$1 == n { print $2; found = 1 } END { if (!found) print n }' "$names" 2>/dev/null || echo "$1"; }
+section() { # name state dir
+  here_name=$(mapped "$1"); head="$here_name"; [ "$here_name" = "$1" ] || head="$here_name (upstream: $1)"
+  [ -d "$skills_dir/$here_name" ] || { d="${3%/*}"; echo "- $1 (${d##*/}): ${2}" >> "$unc"; return; }
+  {
+    echo "## $head ($2)"; echo
+    git log --format='- %s' "$pin..$newsha" -- "$3"; echo
+    echo '```'; git diff --stat "$pin" "$newsha" -- "$3"; echo '```'; echo
+    echo "[compare]($web/compare/$pin...$newsha)"; echo
+  } >> "$out"
+}
+{
+  cat "$t/old" "$t/new" | sort -u
+} | while read -r d; do
+  n="${d##*/}"
+  in_old=$(grep -Fx "$d" "$t/old"); in_new=$(grep -Fx "$d" "$t/new")
+  if [ -n "$in_old" ] && [ -n "$in_new" ]; then
+    git diff --quiet "$pin" "$newsha" -- "$d" || section "$n" changed "$d"
+  elif [ -n "$in_new" ]; then section "$n" added "$d"
+  else section "$n" removed "$d"; fi
+done
+
+[ -s "$out" ] || [ -s "$unc" ] || { echo "No upstream skill changes since $(short "$pin")."; exit 0; }
+title="Upstream skills changed since $(short "$pin")"
+{
+  echo "Handled under the standing rule in docs/agents/upstream-rule.md: port what fits, list every skip, move the reviewed commit, close."; echo
+  echo "Upstream $web at $label ($(short "$newsha")), reviewed $(short "$pin")."; echo
+  cat "$out"
+  if [ -s "$unc" ]; then echo "## Not carried here"; echo; cat "$unc"; fi
+} > "$t/full"
+cat "$t/full"
+[ "$dry" = 1 ] && exit 0
+
+n=$(gh issue list -R "$issue_repo" --state open --search "Upstream skills changed since in:title" --json number,title \
+  --jq '.[] | select(.title | startswith("Upstream skills changed since")) | .number' | head -1)
+if [ -n "$n" ]; then gh issue edit "$n" -R "$issue_repo" --body-file "$t/full"
+else gh issue create -R "$issue_repo" --title "$title" --body-file "$t/full"; fi

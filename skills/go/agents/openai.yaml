@@ -1,0 +1,5 @@
+interface:
+  display_name: "Go"
+  short_description: "Confirm the grilling and run spec, tickets and crew"
+policy:
+  allow_implicit_invocation: false

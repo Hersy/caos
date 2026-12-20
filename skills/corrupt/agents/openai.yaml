@@ -1,0 +1,5 @@
+interface:
+  display_name: "Corrupt"
+  short_description: "Rewrite orderly-method work into the caos method"
+policy:
+  allow_implicit_invocation: false
