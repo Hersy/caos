@@ -344,6 +344,9 @@ class Prompts(Base):
         self.profile("app")
         out = self.ok("crew", "prompt", "orchestrator", "app", "--pilot")
         self.assertIn("PILOT RUN", out)
+        for rule in ("failed or refused dispatch", "nothing to do", "wins over DRAINED and WHEN DONE", "no `caos crew down`", "no `caos crew exit`",
+                     "`caos crew pilot --release app`", "never without the owner's words"):
+            self.assertIn(rule, out)
         self.assertNotIn("planner", out)
 
     def test_no_planner_and_no_second_operator(self):

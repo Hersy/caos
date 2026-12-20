@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -265,6 +266,25 @@ class DownStatus(Up):
         self.orca(*self.TERMS)
         self.ok("crew", "down", "app", "unlocker", cwd=self.root)
         self.assertEqual([c[c.index("--terminal") + 1] for c in self.calls("close")], ["t1"])
+
+    def test_a_pilot_session_closes_nothing_before_the_release(self):
+        self.orca(*self.TERMS)
+        self.env.update(ORCA_TERMINAL_HANDLE="t1", CREW_PILOT="1", CREW_PROJECT="app")
+        for a in (("down",), ("down", "app", "unlocker"), ("exit",)):
+            self.assertIn("caos crew pilot --release app", self.refused("crew", *a))
+        self.assertEqual(self.calls("close"), [])
+        self.ok("crew", "pilot", "--release", "app")
+        self.ok("crew", "down", "app", "orchestrator")
+        self.assertEqual([c[c.index("--terminal") + 1] for c in self.calls("close")], ["t0"])
+        self.ok("crew", "exit")
+        end = time.time() + 15
+        while len(self.calls("close")) < 2 and time.time() < end:
+            time.sleep(0.05)
+        self.assertEqual([c[c.index("--terminal") + 1] for c in self.calls("close")], ["t0", "t1"])
+        self.ok("crew", "up", "app", "--pilot", "operator")
+        for a in (("down",), ("exit",)):
+            self.assertIn("caos crew pilot --release app", self.refused("crew", *a))
+        self.assertEqual(len(self.calls("close")), 2)
 
 
 if __name__ == "__main__":

@@ -651,6 +651,30 @@ class WorkersAndExit(Up):
         self.assertIn("not an Orca terminal", p.stderr)
         self.assertEqual(self.calls(), [])
 
+    def test_a_pilot_session_closes_nothing_before_the_release(self):
+        self.agents(t2=0)
+        self.env.update(ORCA_TERMINAL_HANDLE="t2", CREW_PILOT="1", CREW_PROJECT="me/proj")
+        for again in (False, True):
+            if again:
+                self.assertEqual(self.crew("up", "--pilot", "planner").returncode, 0)
+                open(self.olog, "w").close()
+            for a in (("down",), ("down", "operator"), ("down", "me/proj"), ("exit",)):
+                p = self.crew(*a)
+                self.assertNotEqual(p.returncode, 0, a)
+                self.assertIn("caos crew pilot --release me/proj", p.stderr)
+            self.assertEqual(self.calls(), [])
+            self.assertEqual(self.crew("pilot", "--release", "me/proj").returncode, 0)
+            self.assertEqual(self.crew("down", "orchestrator").returncode, 0)
+            self.assertEqual(self.closes(), ["t1"])
+            self.assertEqual(self.crew("exit").returncode, 0)
+            self.until(lambda: self.closes() == ["t1", "t2"])
+
+    def test_a_pilot_session_may_close_the_wrangler(self):
+        self.orca([self.e.repo], [{"handle": "w", "title": "wrangler"}])
+        self.env.update(CREW_PILOT="1", CREW_PROJECT="me/proj")
+        self.assertEqual(self.crew("down", "wrangler").returncode, 0)
+        self.assertEqual(self.closes(), ["w"])
+
     def test_exit_takes_no_arguments(self):
         self.env["ORCA_TERMINAL_HANDLE"] = "t2"
         self.assertIn("usage", self.crew("exit", "operator").stderr)

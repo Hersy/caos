@@ -172,6 +172,9 @@ class PromptCases(Base):
         self.assertNotIn("PILOT RUN", self.prompt("orchestrator"))
         out = self.prompt("orchestrator", "--pilot")
         self.assertIn("PILOT RUN", out)
+        for rule in ("failed or refused dispatch", "nothing to do", "wins over DRAINED and WHEN DONE", "no `caos crew down`", "no `caos crew exit`",
+                     "`caos crew pilot --release me/proj`", "never without the owner's words"):
+            self.assertIn(rule, out)
         self.assertNotIn("PILOT RUN", self.prompt("orchestrator", "--pilot", "--part=open"))
 
     def test_bare_name_uses_owner_of_profile_or_repo(self):
