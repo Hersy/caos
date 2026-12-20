@@ -3,7 +3,7 @@
 
 `Hersy/caos-skills`: the personal skills provider, plugin and marketplace `caos`. Skills are hand-edited plain text; `upstream/` only records the mattpocock/skills tag the copy started from. Nothing syncs from upstream: no mirror, no overlays.
 
-`Hersy/caos` is the public copy. After each green Checks run on `main`, `.github/workflows/publish.yml` runs `scripts/publish`, which adds one commit there with this repo's files: **everything merged to `main` becomes public**. Never commit to the copy by hand. In a clone of the copy, the tracker named below is private and out of reach.
+`Hersy/caos` is the public copy. After each green Checks run on `main`, `.github/workflows/publish.yml` runs `scripts/publish`, which adds one commit there with this repo's files: **everything merged to `main` becomes public**. Never commit to the copy by hand. The workflow's deploy key cannot change files under `.github/workflows/`: when a merge changes one, the Publish run fails, so run `scripts/publish https://github.com/Hersy/caos.git` from an up-to-date `main` after its Checks are green. In a clone of the copy, the tracker named below is private and out of reach.
 
 - Run `tests/check.sh` and `scripts/check` before committing; CI runs both.
 - Bump `version` in `.claude-plugin/plugin.json` on every change; add new skills to its `skills` list.
