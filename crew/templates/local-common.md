@@ -5,7 +5,12 @@ SCOPE is the open tickets of these tracker folders, each with the clone of its r
 @@CLONES@@
 Never another repo, or a system the project does not own. Other crews' sessions may run on this machine: message only this crew's, and the wrangler.
 
+{{commit_agent}}
 LIMITS, from the owner's approval. Allowed in the repos of SCOPE: worktrees, commits on ticket branches, status changes in the tracker, and the pull request the orchestrator posts after its review. Not allowed: a merge, a build or ship, a reply to a person (review comments are the owner's to answer). Work on any other system the project does not own needs the owner's yes, recorded on the ticket as a `reply` entry; where it is missing, ask for it with a `question`. The profile's rules may narrow this, never the ticket.
+{{/commit_agent}}
+{{commit_owner}}
+LIMITS, from the owner's approval. Allowed in the repos of SCOPE: worktrees, staged changes on ticket branches, status changes in the tracker, and the pull request the orchestrator posts after its review. Not allowed: a merge, a build or ship, a reply to a person (review comments are the owner's to answer). Work on any other system the project does not own needs the owner's yes, recorded on the ticket as a `reply` entry; where it is missing, ask for it with a `question`. The profile's rules may narrow this, never the ticket. This crew's commits are the owner's: no agent runs `git commit`, or anything that commits for it, by any route.
+{{/commit_owner}}
 
 TICKETS: a ref is `<folder>/<number>`, for example demo-app/074 or _shared/012. Every read and change goes through these commands, never by editing a file: the tracker's own tooling publishes and overwrites the ticket body. Run them in the clone of the ticket's repo (`cd <clone> && ...`), which is where they find its tracker folder.
 - `caos ticket show <ref>`: the ticket, then its log.

@@ -1,11 +1,12 @@
 """Seam: the second operator and the browser pre-check through `caos crew` as a subprocess against stub gh and orca."""
 import os
 import re
+import subprocess
 import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_caos_crew_up import Up  # noqa: E402
+from test_caos_crew_up import CAOS, Up  # noqa: E402
 from test_caos_pending import issue  # noqa: E402
 
 SECOND = "second_operator = acme:client:~/.claude-acme\n"
@@ -44,6 +45,25 @@ class Launch(Second):
         self.assertIn("--model sonnet", out)
         self.assertIn("CLAUDE_CONFIG_DIR=/x/stock", self.dry("operator"))
 
+    def test_without_a_directory_it_runs_on_the_crews_configuration(self):
+        self.settings("second_operator = acme:client\n")
+        self.assertNotIn("CLAUDE_CONFIG_DIR", self.dry(ROLE))
+        self.assertNotIn("your own Claude Code configuration", self.ok("prompt", ROLE))
+        self.settings("second_operator = acme:client\nclaude_config_dir = /x/stock\n")
+        self.assertIn("CLAUDE_CONFIG_DIR=/x/stock CREW_ROLE=operator-acme", self.dry(ROLE))
+
+    def test_bare_caos_runs_claude_without_an_inherited_directory(self):
+        stub = os.path.join(self.e.dir, "stub")
+        os.makedirs(stub)
+        with open(os.path.join(stub, "claude"), "w") as f:
+            f.write('#!/bin/sh\necho "[${CLAUDE_CONFIG_DIR-unset}] $*"\n')
+        os.chmod(f.name, 0o755)
+        env = dict(self.env, CLAUDE_CONFIG_DIR="/x/other", CAOS_CONFIG=self.cfg, PATH=stub + os.pathsep + os.environ["PATH"])
+        run = lambda *a: subprocess.run([sys.executable, CAOS, *a], env=env, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(run("--resume", "x y"), "[unset] --resume x y")
+        self.settings("claude_config_dir = /x/stock\n")
+        self.assertEqual(run(), "[/x/stock]")
+
     def test_started_by_a_labelled_runnable_ticket_and_the_first_operator_is_not(self):
         self.board([issue(1, "x", labels=["ready-for-agent", "Client"])])
         self.assertEqual(self.sessions(self.dry()), ["proj-orchestrator", SESSION])
@@ -62,7 +82,7 @@ class Launch(Second):
         self.assertNotIn("operator-", self.ok("status"))
 
     def test_malformed_setting_is_refused_with_the_expected_form(self):
-        for v in ("acme", "acme:client", "acme::~/x", ":client:~/x", "acme:client:relative/dir", "a b:client:~/x"):
+        for v in ("acme", "acme:", "acme:/abs/dir", "acme:~/x", "acme::~/x", ":client:~/x", "acme:client:relative/dir", "a b:client:~/x"):
             self.settings("second_operator = %s\n" % v)
             for verb in (("up", "operator"), ("status",), ("down",), ("prompt", "operator")):
                 p = self.crew(*verb)
@@ -117,7 +137,7 @@ class Prompts(Second):
         out = self.prompt(ROLE)
         self.assertIn("You are proj-operator-acme:", out)
         self.assertIn("Work only tickets labelled `client`", out)
-        self.assertIn("prefer a connector over the browser", out)
+        self.assertIn("Prefer a connector over the browser", out)
         self.assertNotIn("Skip every ticket labelled", out)
         self.assertIn("PER TICKET", out)
 
@@ -166,6 +186,7 @@ class PreCheck(Second):
             self.assertIn("exactly one must be connected", out)
             self.assertIn('"Owner step" to reconnect', out)
             self.assertNotIn("expected account", out)
+            self.assertNotIn("several", out)
 
     def test_with_an_account_for_each_role(self):
         self.settings(SECOND + "browser_accounts = operator:me@home.test, operator-acme:Acme Work\n")
@@ -173,7 +194,7 @@ class PreCheck(Second):
         self.assertIn("expected account: me@home.test.", one)
         self.assertNotIn("Acme Work", one)
         self.assertIn("expected account: Acme Work.", two)
-        self.assertIn("exactly one must be connected", two)
+        self.assertIn("select the one named `Acme Work`", two)
 
     def test_account_of_the_other_role_does_not_leak(self):
         self.settings(SECOND + "browser_accounts = operator-acme:Acme Work\n")

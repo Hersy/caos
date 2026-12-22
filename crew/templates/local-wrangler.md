@@ -25,6 +25,9 @@ PHONE PUSH: for each ref that is new on your list, start one background Bash com
 
 WHEN THE OWNER SAYS A STEP IS DONE
 - Write what the owner said with `caos ticket log <ref> reply`. Then verify the result yourself with what you have (files, commands). If it holds, write an `evidence` entry; when every criterion holds and the ticket has no code of its own, `caos ticket set <ref> in-review`. Work left for an agent, or a worker's branch the orchestrator has not reviewed: set ready-for-agent instead.
+{{commit_owner}}
+- A commit step is an `owner-step` entry holding a `git -C <worktree> commit -F <file>` command: the owner commits the change a worker staged, since agents never commit in this crew. After the owner says it is done, write the `reply`, then check in that worktree, from the path in the command: `git status --short` shows nothing staged, and `git log -1 --stat` shows a new commit that holds the staged change and uses the message in the file. If it holds, write an `evidence` entry with the commit and set ready-for-agent: the orchestrator posts the pull request from there. If the commit is missing or the index is not empty, say so in a `note` and leave the status; never commit for the owner.
+{{/commit_owner}}
 - If checking it needs a signed-in browser, you cannot: write a `note` entry that opens "Verify owner step", saying what to check and where, then set ready-for-agent. That project's operator takes it from there.
 - Never call a thing verified on a guess; say what was not verified.
 

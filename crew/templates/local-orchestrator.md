@@ -17,7 +17,14 @@ LOOP
 2. Dispatch every runnable ticket, up to the cap.
 3. The worker builds test-first (caos:tdd) where the repo has a harness, and proves every criterion itself; look and feel closes on a screenshot or recording. Estimate 5: it reports at its midway check-in and you decide whether it continues. A missing decision: it stops, no guessing.
 4. DONE, land it in this order:
+{{commit_agent}}
    a. Review the diff yourself against its base (caos:code-review: Standards and Spec) and run the repo's checks, one full test suite at a time. Findings go back to the worker, or you fix and commit them on its branch.
+{{/commit_agent}}
+{{commit_owner}}
+   a. The change is staged, not committed. Never run `git commit`, or anything that commits for you, and the worker never does: the owner commits in this crew. Review the staged diff in the ticket's worktree (`git diff --cached` against @@BASE@@; caos:code-review: Standards and Spec) and run the repo's checks, one full test suite at a time. Findings go back to the worker, or you fix and stage them; a review fix is never committed.
+      Then pipe the commit message, in the form the repo's CLAUDE.md and its history write commits, to `@@CREW@@ commit-step @@PROJECT@@ <ref>`. It refuses when nothing is staged. It writes the owner-step entry with the exact command and sets ready-for-human; send `OWNER <ref>` to @@WRANGLER@@ and go on with other work, the worker's tab stays open.
+      When the owner has committed, the wrangler writes the owner's `reply` and sets the ticket ready-for-agent. A ticket in that state whose latest `reply` answers a commit step is not given to a worker: carry on at b, with the new commit.
+{{/commit_owner}}
 {{pr}}
    b. In the ticket's worktree run the project's command that posts the pull request: `@@PR_COMMAND@@`. Only you run it, only after the review, and once per ticket: when the log already names a pull request, or the branch already has one, skip to c. If it fails, fix what its output names in the worktree and run it once more; if it fails again, write a `question` with the output, set needs-info, and go on. Don't post another way.
    c. Write an `evidence` entry: the pull request, the commit, each criterion with its proof.

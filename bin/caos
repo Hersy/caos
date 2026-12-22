@@ -21,7 +21,8 @@ import time
 import urllib.parse
 
 GH_MIN = (2, 94)
-USAGE = """usage: caos pending [--all|<repo>]
+USAGE = """usage: caos [claude flags...]   (Claude Code on the crew's configuration directory)
+       caos pending [--all|<repo>]
        caos claim <folder/number|number|key>
        caos ticket set <folder/number|number|key> <status>
        caos ticket log <folder/number|number|key> <brief|handoff|evidence|question|owner-step|reply|note>   (the text on stdin)
@@ -43,6 +44,7 @@ USAGE = """usage: caos pending [--all|<repo>]
        caos crew status [project|wrangler|wrangler-<name>]
        caos crew worker <project> <ref> [--dry-run]
        caos crew worker --close <project> <ref>
+       caos crew commit-step <project> <ref>   (the commit message on stdin; for COMMIT: owner)
        caos crew filler [project] [--pilot]
        caos crew filler --release <ref>
        caos crew pilot --release [project]
@@ -975,9 +977,10 @@ def second_operator():
     v = read_settings().get("second_operator")
     if not v:
         return None
-    m = re.fullmatch(r'([A-Za-z][\w-]*):([^\s"`$\\][^"`$\\]*):(~?/.+)', v)
+    m = (re.fullmatch(r'([A-Za-z][\w-]*):([^\s"`$\\][^"`$\\]*):(~?/.+)', v)
+         or re.fullmatch(r'([A-Za-z][\w-]*):([^\s:"`$\\/~][^:"`$\\]*)()', v))
     if not m:
-        die("second_operator: expected <name>:<label>:<config dir>, the directory absolute or under ~/, got %r" % v)
+        die("second_operator: expected <name>:<label> or <name>:<label>:<config dir>, the directory absolute or under ~/, got %r" % v)
     return {"role": "operator-" + m.group(1), "label": m.group(2).strip(), "dir": os.path.expanduser(m.group(3))}
 
 
@@ -1098,6 +1101,8 @@ def local_project(name, fields):
     for k in ("SHARED", "INITIATIVE"):
         if fields.get(k):
             die("%s: %s does not go with REPOS that are paths of local clones" % (name, k))
+    if "COMMIT" in fields and fields["COMMIT"] != "owner":
+        die("%s: COMMIT must be `owner` or left out, got %r" % (name, fields["COMMIT"]))
     branch = fields.get("BRANCH")
     if branch and "{num}" not in branch and "{key}" not in branch:
         die("%s: BRANCH needs {num} or {key}, got %r" % (name, branch))
@@ -1207,10 +1212,15 @@ def wrangler_prompt(part, title):
         out = template(WRANGLER).replace("@@REPOS@@", " ".join(wrangler_scope()))
     else:
         clones = ["- %s: %s (project %s)" % (os.path.basename(d), c, p["project"]) for p in wrangler_projects(title) for d, c in p["trackers"]]
-        out = template("local-wrangler").replace("@@CLONES@@", "\n".join(clones)).replace("@@WRANGLER@@", title)
+        owner = any(p["fields"].get("COMMIT") for p in wrangler_projects(title))
+        out = render_blocks(template("local-wrangler"), {"commit_owner": owner}).rstrip("\n").replace("@@CLONES@@", "\n".join(clones)).replace("@@WRANGLER@@", title)
     out = out.replace("@@CREW@@", "caos crew")
     opening = read_settings().get("wrangler_opening")
     print_part(opening + " " + out if opening else out, part)
+
+
+def render_blocks(out, blocks):
+    return re.sub(r"^\{\{(\w+)\}\}\n(.*?)^\{\{/\1\}\}\n", lambda m: m.group(2) if blocks[m.group(1)] else "", out + "\n", flags=re.M | re.S)
 
 
 def crew_prompt(role, arg, part, pilot):
@@ -1228,9 +1238,9 @@ def crew_prompt(role, arg, part, pilot):
     cap = str(workers_max(p))
     if role == "orchestrator" and not local and f.get("WORKERS") != "claude":
         out += "\n\n" + template("orca-workers")
-    blocks = {"hub": hub, "initiative": hub and f.get("INITIATIVE"), "second": second, "is_second": is_second, "is_first": second and not is_second, "account": account,
-              "pr": f.get("PR_COMMAND"), "no_pr": not f.get("PR_COMMAND")}
-    out = re.sub(r"^\{\{(\w+)\}\}\n(.*?)^\{\{/\1\}\}\n", lambda m: m.group(2) if blocks[m.group(1)] else "", out + "\n", flags=re.M | re.S)
+    blocks = {"hub": hub, "initiative": hub and f.get("INITIATIVE"), "second": second, "is_second": is_second, "own_dir": is_second and second["dir"], "is_first": second and not is_second, "account": account,
+              "pr": f.get("PR_COMMAND"), "no_pr": not f.get("PR_COMMAND"), "commit_owner": f.get("COMMIT"), "commit_agent": not f.get("COMMIT")}
+    out = render_blocks(out, blocks)
     init = f.get("INITIATIVE") or "none; its specs and tickets go under the catch-all initiative, maintenance"
     for k, v in {"REPOS": " ".join(p["repos"]), "SHARED": " ".join(p["shared"]) or "none", "INITIATIVE": init,
                  "OTHERS": ", ".join(other_crews(p)) or "none", "HUB": hub or "", "PROJECT": p["project"], "NAME": p["name"],
@@ -1552,7 +1562,7 @@ def launch_command(p, role, pilot, model, mode, session=None, ref=None, own=None
     own = p["fields"].get("CONFIG_DIR") if p and p["trackers"] else own
     if role == WRANGLER and session != WRANGLER:
         paths += " CREW_WRANGLER=" + session
-    cfgdir = second["dir"] if second and role == second["role"] else os.path.expanduser(own or settings.get("claude_config_dir") or "")
+    cfgdir = second["dir"] if second and role == second["role"] and second["dir"] else os.path.expanduser(own or settings.get("claude_config_dir") or "")
     effort = settings.get("effort")
     return ("%sCREW_ROLE=%s%s%s%s%s claude -n %s --model %s%s%s --autocompact 250000 --settings %s "
             '--agents "$(%s crew agents)" --append-system-prompt %s %s') % (
@@ -2113,6 +2123,35 @@ def worker_close(d, orca, full, n, ref, title):
     print("%s: removed %s and %s" % (ref, wp, branch))
 
 
+def commit_step(rest):
+    if len(rest) != 2:
+        die(USAGE)
+    p = load_project(rest[0])
+    if not p["trackers"] or not p["fields"].get("COMMIT"):
+        die("%s: commit-step needs COMMIT: owner in a local profile" % p["project"])
+    d, c, t = local_worker_ticket(p, rest[1])
+    ref = local_ref(t)
+    wp, branch = recorded_worktree(c, ref)
+    if not wp:
+        die("%s: no worktree recorded in %s" % (ref, c))
+    staged = git_out("-C", wp, "diff", "--cached", "--quiet")
+    if staged.returncode != 1:
+        die("%s: nothing staged in %s" % (ref, wp) if not staged.returncode else "git diff failed in %s: %s" % (wp, staged.stderr.strip()))
+    msg = sys.stdin.read().strip("\r\n")
+    if not msg.strip():
+        die("the commit message is empty; pass it on stdin")
+    gitdir = git_out("-C", wp, "rev-parse", "--absolute-git-dir").stdout.strip()
+    path = os.path.join(gitdir, "CAOS_COMMIT_MSG")
+    entry = ("Commit the staged change of %s on branch %s. It takes about a minute. Run:\n\n    git -C %s commit -F %s\n\n"
+             "Then reply \"committed\". The message:\n\n%s" % (ref, branch, shlex.quote(wp), shlex.quote(path), msg))
+    with tracker_lock(d):
+        t = find_ticket(local_tickets(d), ref, d)
+        write_text(path, msg + "\n")
+        commit_files({log_path(t): with_entry(t, "owner-step", entry)}, "Log %s: owner-step" % label(t))
+        set_ticket_status(t, "ready-for-human", "Set")
+    print("%s: commit step written; status ready-for-human" % ref)
+
+
 def crew_pilot(rest):
     arg, _, flags = crew_args(rest, ("--release",))
     if "--release" not in flags:
@@ -2248,6 +2287,8 @@ def crew_cmd(args):
         return crew_status(rest)
     if verb == "worker":
         return crew_worker(rest)
+    if verb == "commit-step":
+        return commit_step(rest)
     if verb == "filler":
         return crew_filler(rest)
     if verb == "pilot":
@@ -2275,9 +2316,23 @@ def crew_cmd(args):
     die(USAGE)
 
 
+def run_claude(args):
+    env, d = dict(os.environ), read_settings().get("claude_config_dir")
+    # unset, not set to ~/.claude: Claude Code keeps a separate login for a directory that is named
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    if d:
+        env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(d)
+    try:
+        os.execvpe("claude", ["claude"] + args, env)
+    except FileNotFoundError:
+        die("claude is not on PATH")
+
+
 def main():
     a = sys.argv[1:]
-    if a[:1] == ["estimate"]:
+    if not a or (a[0].startswith("-") and a[0] not in ("-h", "--help")):
+        run_claude(a)
+    elif a[:1] == ["estimate"]:
         estimate_cmd(a[1:])
     elif a[:1] == ["settings"] and len(a) == 1:
         settings_cmd()

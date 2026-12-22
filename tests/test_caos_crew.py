@@ -199,7 +199,7 @@ class PromptCases(Base):
         self.assertNotEqual(p.returncode, 0)
 
     def test_usage_lists_crew(self):
-        p = self.e.run()
+        p = self.e.run("--help")
         self.assertIn("caos crew prompt", p.stderr)
 
 
