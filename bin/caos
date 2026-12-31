@@ -63,7 +63,7 @@ STATUS_COLORS = {"Todo": "GRAY", "In progress": "YELLOW", "In review": "BLUE", "
 CATCH_ALL = "maintenance"
 SUB_ISSUE_CAP = 100
 ISSUE_Q = """query Issue($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){id nameWithOwner
-issue(number:$number){id databaseId number title state body subIssues(first:100){totalCount nodes{id databaseId number state closedAt repository{nameWithOwner}}}
+issue(number:$number){id databaseId number title state body subIssues(first:100){totalCount nodes{id databaseId number state closedAt repository{nameWithOwner isArchived}}}
 parent{id number repository{nameWithOwner}} projectItems(first:50){nodes{id project{id title closed}}}}}}"""
 
 ISSUES = """issues(states:OPEN,first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{number title body createdAt
@@ -701,7 +701,7 @@ def check_room(parent, issue):
     full = "%s is full: GitHub caps a parent at %d sub-issues" % (parent["ref"], SUB_ISSUE_CAP)
     if marker(CATCH_ALL) not in (parent["body"] or ""):
         die(full)
-    closed = sorted((c for c in parent["subIssues"]["nodes"] if c["state"] == "CLOSED"), key=lambda c: c["closedAt"])
+    closed = sorted((c for c in parent["subIssues"]["nodes"] if c["state"] == "CLOSED" and not c["repository"]["isArchived"]), key=lambda c: c["closedAt"])
     if len(closed) < over:
         die("%s, and too few of them are closed to make room" % full)
     return closed[:over]

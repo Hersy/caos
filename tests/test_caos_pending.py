@@ -45,7 +45,7 @@ def gissue(i, repo):
     return {"id": i.get("id"), "databaseId": i.get("databaseId"), "number": i["number"], "title": i["title"],
         "state": i.get("state", "OPEN"), "body": i.get("body", ""),
         "subIssues": {"totalCount": kids(i), "nodes": [{"id": x["id"], "databaseId": x.get("databaseId"), "number": x["number"],
-            "state": x.get("state", "OPEN"), "closedAt": x.get("closedAt"), "repository": {"nameWithOwner": repo_of(x)}} for x in issues() if i.get("id") and x.get("parent") == i["id"]]},
+            "state": x.get("state", "OPEN"), "closedAt": x.get("closedAt"), "repository": {"nameWithOwner": repo_of(x), "isArchived": bool(d["repos"][repo_of(x)].get("archived"))}} for x in issues() if i.get("id") and x.get("parent") == i["id"]]},
         "parent": par and {"id": par["id"], "number": par["number"], "repository": {"nameWithOwner": repo_of(par)}},
         "projectItems": {"nodes": [{"id": it["id"], "project": {k: p[k] for k in ("id", "title", "closed")}}
             for p in d.get("projects", []) for it in p["items"] if i.get("id") and it["content"] == i["id"]]}}
@@ -151,7 +151,10 @@ def hub_rest():
         child["parent"] = parent["id"]; save()
         print(json.dumps(parent)); sys.exit(0)
     if method == "DELETE" and sub == "sub_issue":
-        next(i for i in issues() if i.get("databaseId") == body["sub_issue_id"])["parent"] = None; save()
+        child = next(i for i in issues() if i.get("databaseId") == body["sub_issue_id"])
+        if d["repos"][repo_of(child)].get("archived"):
+            sys.stderr.write("gh: Repository was archived so is read-only. (HTTP 403)\\n"); sys.exit(1)
+        child["parent"] = None; save()
         print("{}"); sys.exit(0)
     if method == "PATCH" and n is not None and sub is None:
         i = next(i for i in repo["issues"] if i["number"] == n)

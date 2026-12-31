@@ -271,6 +271,16 @@ class HubCases:
         self.assertEqual([self.issue("lib", n)["parent"] for n in (150, 170, 101, 102)], [None, None, root, root])
         self.assertEqual(self.issue("app", 1)["parent"], root)
 
+    def test_add_skips_closed_issues_of_archived_repos(self):
+        root = self.full_maintenance({**self.CLOSED, 120: "2025-12-01T00:00:00Z"})
+        s = self.state()
+        moved = [i for i in s["repos"][self.OWNER + "/lib"]["issues"] if i["number"] == 120]
+        s["repos"][self.OWNER + "/lib"]["issues"].remove(moved[0])
+        s["repos"][self.OWNER + "/old"] = {"id": "R_old", "archived": True, "issues": moved}
+        self.e.set(s)
+        self.assert_made_room(self.ok("add", self.ref("app", 1)), root)
+        self.assertEqual(self.issue("old", 120)["parent"], root)
+
     def test_add_to_full_maintenance_named_as_parent_makes_room(self):
         root = self.full_maintenance(self.CLOSED)
         self.assert_made_room(self.ok("add", self.ref("app", 1), "--parent", self.ref("tracker", 1)), root)
